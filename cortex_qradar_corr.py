@@ -107,12 +107,12 @@ def build(config: dict, review: list, exclude: set) -> dict:
 
 
 def line(config: dict, c: dict) -> str:
-    base = str(config.get("qradar_url") or "").rstrip("/")
+    base = str(config.get("cortexbot_qradar_ui_url") or config.get("qradar_url") or "").rstrip("/")
     parts = []
     for o in c["top"]:
         ref = f"#{o['id']}"
         if base:
-            ref = f"<{base}/console/qradar.jsp?appName=Sem&pageId=OffenseSummary&summaryId={o['id']}|#{o['id']}>"
+            ref = f"<{base}/console/qradar/jsp/QRadar.jsp?appName=Sem&pageId=OffenseSummary&summaryId={o['id']}|#{o['id']}>"
         parts.append(f"{ref} [m{o.get('magnitude')}] {(o.get('description') or '').replace(chr(10), ' ')[:60]}")
     more = f" (+ще {c['total'] - len(c['top'])})" if c["total"] > len(c["top"]) else ""
     return f"   🔗 QRadar, відкриті офенси того ж хоста: {'; '.join(parts)}{more}"

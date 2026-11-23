@@ -315,7 +315,7 @@ def report_qr_open(cfg: dict) -> str:
     offs.sort(key=lambda o: (-int(o.get("magnitude") or 0), -int(o.get("id") or 0)))
     lines = [f"*QRadar: відкриті офенси magnitude ≥ {cfg.get('cortexbot_qradar_min_magnitude')} за {cfg.get('cortexbot_qradar_hours')} год — {len(offs)}*"]
     for o in offs[:30]:
-        link = f"<{ui_base(cfg)}/console/qradar.jsp?appName=Sem&pageId=OffenseSummary&summaryId={o['id']}|#{o['id']}>"
+        link = f"<{ui_base(cfg)}/console/qradar/jsp/QRadar.jsp?appName=Sem&pageId=OffenseSummary&summaryId={o['id']}|#{o['id']}>"
         lines.append(f"• {link} [m{o.get('magnitude')}] {q(o.get('description'))[:80]} — {q(o.get('offense_source'))}"
                      f"{' 👤 ' + q(o.get('assigned_to')) if o.get('assigned_to') else ''}")
     if len(offs) > 30:
@@ -754,7 +754,7 @@ def offense_detail_card(cfg: dict, oid: str) -> tuple:
     btns = []
     if status == "OPEN":
         btns += [pbutton("Дорозслідувати", "i_off", {"id": oid}, True, "search"), pbutton("Закрити", "c_off", {"id": oid}, False, "close")]
-    btns.append(link_button("Відкрити в QRadar", f"{ui_base(cfg)}/console/qradar.jsp?appName=Sem&pageId=OffenseSummary&summaryId={oid}"))
+    btns.append(link_button("Відкрити в QRadar", f"{ui_base(cfg)}/console/qradar/jsp/QRadar.jsp?appName=Sem&pageId=OffenseSummary&summaryId={oid}"))
     btns.append(pbutton("◀ Мої офенси", "r_qr_open"))
     secs.append({"widgets": [{"buttonList": {"buttons": btns}}]})
     title = f"Офенс #{oid}"
