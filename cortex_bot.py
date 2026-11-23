@@ -819,16 +819,21 @@ def vertex_verdict(cfg: dict, system: str, prompt: str) -> dict | None:
             cia.SYSTEM = saved
 
 
-def investigate_case(cfg: dict, iid: str) -> str:
+def investigate_case(cfg: dict, iid: str):
     import cortex_incident_ai as cia
     c = cortex_case(cfg, iid)
     if not c["inc"]:
         return f"⚠️ Кейс #{iid} не знайдено."
     v = vertex_verdict(cfg, cia.SYSTEM, cia.build_prompt(c["inc"], c["alerts"], 15))
-    return fmt_verdict(f"кейс Cortex #{iid}", v, len(c["alerts"]))
+    inc = c["inc"]
+    sev = str(inc.get("severity") or "").lower()
+    facts = [kv("Серйозність", f"{SEV_ICON.get(sev, '⬜')} {SEV_UA.get(sev, sev)} · алертів: {inc.get('alert_count')}"),
+             kv("Хости", ", ".join(short_host(h) for h in (inc.get("hosts") or [])[:5])),
+             kv("Користувачі", ", ".join(str(u).split(":")[0] for u in (inc.get("users") or [])[:5]))]
+    return verdict_card("case", iid, f"Кейс #{iid}", f"{q(inc.get('description'))[:100]}", v, len(c["alerts"]), facts)
 
 
-def investigate_offense(cfg: dict, oid: str) -> str:
+def investigate_offense(cfg: dict, oid: str):
     d = offense_data(cfg, oid)
     ev = offense_events(cfg, oid)
     o = d["o"]
@@ -836,15 +841,32 @@ def investigate_offense(cfg: dict, oid: str) -> str:
                                   "event_count", "categories", "source_network", "username_count")}
     head.update(rules=d["rules"], sources=d["src"], destinations=d["dst"])
     prompt = "ДАНІ:\n" + json.dumps({"offense": head, "events_sample": ev}, ensure_ascii=False)[:14000]
-    return fmt_verdict(f"офенс QRadar #{oid}", vertex_verdict(cfg, OFFENSE_SYSTEM, prompt), len(ev))
+    facts = [kv("Magnitude", f"{mag_icon(o.get('magnitude'))} {o.get('magnitude')} · подій: {o.get('event_count')}"),
+             kv("Джерело", o.get("offense_source"))]
+    return verdict_card("off", oid, f"Офенс #{oid}", q(o.get("description"))[:100],
+                        vertex_verdict(cfg, OFFENSE_SYSTEM, prompt), len(ev), facts)
 
 
-def fmt_verdict(what: str, v: dict | None, n: int) -> str:
+def bullets(text: str, limit: int = 6) -> str:
+    """Довгий абзац моделі → маркований список по реченнях (Chat card підтримує <br>)."""
+    parts = [x.strip() for x in re.split(r"(?<=[.!?;])\s+", str(text or "").strip()) if x.strip()]
+    return "<br>".join(f"• {q(x)}" for x in parts[:limit]) or "—"
+
+
+def verdict_card(kind: str, tid: str, title: str, sub: str, v: dict | None, n: int, facts: list) -> tuple:
+    what = title.lower()
     if not v:
-        return f"⚠️ Дорозслідування ({what}): модель не дала відповіді — спробуйте пізніше."
-    return (f"🔬 *Дорозслідування: {what}*\n{VERDICT_ICON.get(v['verdict'], v['verdict'])}\n"
-            f"*Що сталось:* {q(v['summary'])}\n*Що перевірити:* {q(v['next_step'])}\n"
-            f"_Рекомендація моделі за {n} записами даних — не рішення; нічого не закрито й не змінено._")
+        return None, f"⚠️ Дорозслідування ({what}): модель не дала відповіді — спробуйте пізніше."
+    d, c = ("d_case", "c_case") if kind == "case" else ("d_off", "c_off")
+    secs = [{"header": "Вердикт моделі", "widgets": [{"textParagraph": {"text": f"<b>{q(VERDICT_ICON.get(v['verdict'], v['verdict']))}</b>"}}]},
+            {"header": "Про що", "widgets": facts},
+            {"header": "Що сталось", "widgets": [{"textParagraph": {"text": bullets(v["summary"])}}]},
+            {"header": "Що перевірити", "widgets": [{"textParagraph": {"text": bullets(v["next_step"], 4)}}]},
+            {"widgets": [{"textParagraph": {"text": f"<i>Рекомендація моделі за {n} записами даних — не рішення; нічого не закрито й не змінено.</i>"}},
+                         {"buttonList": {"buttons": [pbutton("Деталі", d, {"id": tid}, False, "description"),
+                                                     pbutton("Закрити", c, {"id": tid}, False, "close"),
+                                                     pbutton("☰ Меню", "home")]}}]}]
+    return card(f"inv-{kind}-{tid}", f"🔬 Дорозслідування: {title}", sub, secs), f"Дорозслідування {what}"
 
 
 # ============================================================================ картки
@@ -924,7 +946,7 @@ async def run_action(cfg: dict, fn: str, params: dict, space: str, thread: str, 
         if isinstance(res, tuple):
             cards, title = res
             if not cards:
-                await asyncio.to_thread(chat_post, cfg, space, f"⚠️ Не знайдено: #{kind_id}.", thread)
+                await asyncio.to_thread(chat_post, cfg, space, title if title.startswith("⚠️") else f"⚠️ Не знайдено: #{kind_id}.", thread)
             else:
                 ok = await asyncio.to_thread(chat_post, cfg, space, title, thread, cards)
                 if not ok:

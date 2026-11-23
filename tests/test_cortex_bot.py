@@ -1,3 +1,4 @@
+import json
 """cortex_bot v2: list/detail cards, close flow (kill-switch, validation, audit), investigate.
 Run: python -m pytest tests/test_cortex_bot.py   (no network: Cortex/QRadar/Vertex are mocked)."""
 import asyncio
@@ -109,10 +110,17 @@ def test_investigate_case_formats_and_is_readonly(monkeypatch):
     monkeypatch.setattr(cb, "cortex_case", lambda c, i: {"inc": INC, "alerts": [ALERT], "net": [], "files": []})
     monkeypatch.setattr(cb, "vertex_verdict", lambda c, s, p: {"verdict": "benign", "summary": "шум", "next_step": "нічого"})
     monkeypatch.setattr(cb, "cortex_call", lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not write")))
-    out = cb.investigate_case(cfg(), "613")
-    assert "Дорозслідування" in out and "нічого не закрито" in out
+    cards, title = cb.investigate_case(cfg(), "613")
+    blob = json.dumps(cards, ensure_ascii=False)
+    assert "Дорозслідування" in blob and "нічого не закрито" in blob and "Що перевірити" in blob and "Деталі" in blob
     monkeypatch.setattr(cb, "vertex_verdict", lambda c, s, p: None)
-    assert "не дала відповіді" in cb.investigate_case(cfg(), "613")
+    cards, title = cb.investigate_case(cfg(), "613")
+    assert cards is None and "не дала відповіді" in title
+
+
+def test_bullets_split_sentences():
+    out = cb.bullets("Перше речення. Друге речення; третє.")
+    assert out.count("•") == 3 and "<br>" in out
 
 
 def test_handle_event_routes(monkeypatch):
