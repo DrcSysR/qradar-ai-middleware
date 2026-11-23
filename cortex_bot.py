@@ -493,7 +493,6 @@ def case_list_card(cfg: dict, offset: int, email: str = "", scope: str = "mine")
     if offset + page < len(inc):
         nav.append(pbutton(f"Ще ▶ ({len(inc) - offset - page})", fn, {"offset": offset + page}))
     nav.append(pbutton("Усі нові" if scope == "mine" else "Мої", "r_review_all" if scope == "mine" else "r_review"))
-    nav.append(pbutton("☰ Меню", "home"))
     secs.append({"widgets": [{"buttonList": {"buttons": nav}}]})
     if not inc:
         secs.insert(0, {"widgets": [{"textParagraph": {"text": "Призначених на вас кейсів немає." if scope == "mine" else "Нових кейсів немає."}}]})
@@ -544,7 +543,7 @@ def case_detail_card(cfg: dict, iid: str) -> tuple:
     btns = [pbutton("Дорозслідувати", "i_case", {"id": iid}, True, "search"), pbutton("Закрити", "c_case", {"id": iid}, False, "close")]
     if url and str(url).startswith("https://"):
         btns.append(link_button("Відкрити в XDR", url))
-    btns.append(pbutton("☰ Меню", "home"))
+    btns.append(pbutton("◀ Мої кейси", "r_review"))
     secs.append({"widgets": [{"buttonList": {"buttons": btns}}]})
     title = f"Кейс #{iid}"
     return card(f"case-{iid}", title, f"{SEV_ICON.get(sev, '⬜')} {SEV_UA.get(sev, sev)} · {inc.get('status')} · {q(inc.get('description'))[:60]}", secs), title
@@ -656,7 +655,7 @@ def offense_list_card(cfg: dict, offset: int, email: str = "", scope: str = "min
         return card("offenses", title, "потрібна відповідність пошти й логіна QRadar", [
             {"widgets": [{"textParagraph": {"text": f"Пошті {q(email)} не відповідає жоден користувач QRadar. Адміністратор може додати її в "
                                                     "cortexbot_qradar_user_map. Поки що можна подивитись усі відкриті."}},
-                         {"buttonList": {"buttons": [pbutton("Усі відкриті", "r_qr_all", None, True), pbutton("☰ Меню", "home")]}}]}]), title
+                         {"buttonList": {"buttons": [pbutton("Усі відкриті", "r_qr_all", None, True)]}}]}]), title
     if scope == "mine":
         offs = qradar_assigned(cfg, user)
     else:
@@ -682,7 +681,6 @@ def offense_list_card(cfg: dict, offset: int, email: str = "", scope: str = "min
     if offset + page < len(offs):
         nav.append(pbutton(f"Ще ▶ ({len(offs) - offset - page})", fn, {"offset": offset + page}))
     nav.append(pbutton("Усі відкриті" if scope == "mine" else "Мої", "r_qr_all" if scope == "mine" else "r_qr_open"))
-    nav.append(pbutton("☰ Меню", "home"))
     secs.append({"widgets": [{"buttonList": {"buttons": nav}}]})
     if not offs:
         secs.insert(0, {"widgets": [{"textParagraph": {"text": "Призначених на вас відкритих офенсів немає." if scope == "mine" else "Відкритих офенсів немає."}}]})
@@ -757,7 +755,7 @@ def offense_detail_card(cfg: dict, oid: str) -> tuple:
     if status == "OPEN":
         btns += [pbutton("Дорозслідувати", "i_off", {"id": oid}, True, "search"), pbutton("Закрити", "c_off", {"id": oid}, False, "close")]
     btns.append(link_button("Відкрити в QRadar", f"{ui_base(cfg)}/console/qradar.jsp?appName=Sem&pageId=OffenseSummary&summaryId={oid}"))
-    btns.append(pbutton("☰ Меню", "home"))
+    btns.append(pbutton("◀ Мої офенси", "r_qr_open"))
     secs.append({"widgets": [{"buttonList": {"buttons": btns}}]})
     title = f"Офенс #{oid}"
     return card(f"off-{oid}", title, f"{mag_icon(o.get('magnitude'))} magnitude {o.get('magnitude')} · {status}", secs), title
@@ -865,7 +863,8 @@ def verdict_card(kind: str, tid: str, title: str, sub: str, v: dict | None, n: i
             {"widgets": [{"textParagraph": {"text": f"<i>Рекомендація моделі за {n} записами даних — не рішення; нічого не закрито й не змінено.</i>"}},
                          {"buttonList": {"buttons": [pbutton("Деталі", d, {"id": tid}, False, "description"),
                                                      pbutton("Закрити", c, {"id": tid}, False, "close"),
-                                                     pbutton("☰ Меню", "home")]}}]}]
+                                                     pbutton("◀ Мої кейси" if kind == "case" else "◀ Мої офенси",
+                                                             "r_review" if kind == "case" else "r_qr_open")]}}]}]
     return card(f"inv-{kind}-{tid}", f"🔬 Дорозслідування: {title}", sub, secs), f"Дорозслідування {what}"
 
 
