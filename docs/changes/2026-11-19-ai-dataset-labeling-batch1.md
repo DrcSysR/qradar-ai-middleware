@@ -34,3 +34,5 @@
 
 ## Наступні партії
 `python3 tools/dataset_label.py <знімок> labels.json` розмічає лише рядки з `claude_label IS NULL`. Cortex-випадки (4) розмічено вручну (усі PAN NGFW «prevented», напрямок і хост у збереженому доказі відсутні).
+
+> Оновлення 2026-11-24: схема міток змінена на `close|*` / `tier2|*`, актуальні числа й вердикти — у [2026-11-24-ai-dataset-labeling-final.md](2026-11-24-ai-dataset-labeling-final.md).

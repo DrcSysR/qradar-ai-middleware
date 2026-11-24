@@ -3,8 +3,8 @@
 Запуск (локально, на знімку БД):  python3 tools/dataset_label.py ai_dataset_snapshot.db labels.json
 Пише JSON [[ukey, "close|benign", reason], ...] ЛИШЕ для рядків з claude_label IS NULL; у БД записує окремий крок
 (UPDATE ... WHERE claude_label IS NULL, від користувача qmiddleware). human_label не чіпає.
-Мітки: close|benign, close|malicious (реальна, але зупинена атака із зовнішнього джерела; «mitigated» у причині), close|insufficient_data (діапазон 0.4-0.6 рубрики),
-review|suspicious (ГІПОТЕЗА, не знахідка). Рядки, що не покриті правилами (shape not covered / not in reviewed table), лишаються NULL.
+Мітки (з 2026-11-21: розмічаємо лише певні випадки, сумнівні -> tier-2/людина): close|benign, close|malicious (реальна, але зупинена атака із зовнішнього джерела; «mitigated» у причині), tier2|doubtful (сумнів/недостатньо доказів: НЕ авто-закриття, на дорозслідування tier-2 чи людини),
+tier2|suspicious (ГІПОТЕЗА, не знахідка; пріоритет для людини). Рядки, що не покриті правилами (shape not covered / not in reviewed table), лишаються NULL.
 Це правила, а не незалежна експертиза: збіг з вердиктами моделі (99%) частково тавтологічний.
 LK — таблиця перевірених рядків ін'єкцій (injector, injector_path, target_path, target_proc) -> (S|U|B, причина);
 нові рядки, яких немає в LK, отримують U «not in reviewed table» і мають бути розглянуті вручну.
@@ -131,8 +131,8 @@ LK = {('#-csinstallerservice.exe', 'c:\\windows\\system#\\drivers\\crowdstrike\\
                                                                                              'unknown injector -> claude.exe (injector not '
                                                                                              'recorded)'),
  ('?', '&lt;unknown process&gt;', 'c:\\windows\\system#\\cmd.exe', 'cmd.exe'): ('U', 'unknown->cmd'),
- ('?', '&lt;unknown process&gt;', 'c:\\windows\\system#\\csrss.exe', 'csrss.exe'): ('S',
-                                                                                    "невідомий інжектор->csrss.exe: ін'єкція в системний процес"),
+ ('?', '&lt;unknown process&gt;', 'c:\\windows\\system#\\csrss.exe', 'csrss.exe'): ('U',
+                                                                                    "unknown injector->csrss.exe (Acct DWM-2); fleet-wide (17+ hosts), advisor 2026-11-21: not a hypothesis"),
  ('?', '&lt;unknown process&gt;', 'c:\\windows\\system#\\defrag.exe', 'defrag.exe'): ('U', 'unknown->defrag'),
  ('?', '&lt;unknown process&gt;', 'c:\\windows\\system#\\dllhost.exe', 'dllhost.exe'): ('U', 'unknown->dllhost'),
  ('?', '&lt;unknown process&gt;', 'c:\\windows\\system#\\driverstore\\filerepository\\snapo#.inf_amd#_#d#b#b#\\snapos#.exe', 'snapos#.exe'): ('U',
@@ -389,7 +389,7 @@ LK = {('#-csinstallerservice.exe', 'c:\\windows\\system#\\drivers\\crowdstrike\\
                                                                                                                                       'розвідка '
                                                                                                                                       'мережі з '
                                                                                                                                       'браузера'),
- ('chrome.exe', 'c:\\program files\\google\\chrome\\application\\chrome.exe', 'c:\\windows\\system#\\ntdll.dll', 'ntdll.dll'): ('S',
+ ('chrome.exe', 'c:\\program files\\google\\chrome\\application\\chrome.exe', 'c:\\windows\\system#\\ntdll.dll', 'ntdll.dll'): ('U',
                                                                                                                                 'chrome->ntdll.dll: '
                                                                                                                                 'ціль-бібліотека, '
                                                                                                                                 'нетипово'),
@@ -1616,7 +1616,7 @@ LK = {('#-csinstallerservice.exe', 'c:\\windows\\system#\\drivers\\crowdstrike\\
                                                                                                                            'managed agent or dev '
                                                                                                                            'tool starting shell')}
 
-MANUAL = {'2175031': ('close|insufficient_data', 'manual: expired-password failures at RDGW from one external IP for one named account, no success row; looks like a legitimate user, no spraying')}
+MANUAL = {'2175031': ('tier2|doubtful', 'manual: expired-password failures at RDGW from one external IP for one named account, no success row; looks like a legitimate user, no spraying')}
 
 RANK={'N':0,'X':0.5,'B':1,'M':1.5,'U':2,'S':3}
 import ipaddress
@@ -1630,18 +1630,45 @@ def isint(ip):
     except ValueError: return str(ip).startswith('<ip-int>')
 BEN_CAT=('google','windows update','appgroup','low-risk','computer-and-internet','content-delivery','business','reference','online-storage','streaming','social','artificial','internet-comm','shopping','messang','web-hosting','personal','shareware','web-adv','news','travel','education','search','software','financial','health','government','entertainment','sports','job','real-estate')
 BAD_CAT=('malware','command-and-control','phishing','proxy-avoidance','hacking','grayware','ransomware','parked','high-risk','dynamic-dns','questionable')
+SENS=('lsass.exe','winlogon.exe','csrss.exe','services.exe','smss.exe','wininit.exe')
+SHELL=('cmd.exe','powershell.exe','rundll#.exe','regsvr#.exe','wscript.exe','mshta.exe','cscript.exe')
+HOSTS=('rundll#.exe','regsvr#.exe','msiexec.exe','dllhost.exe','runonce.exe','winrshost.exe','python.exe','py.exe','node.exe','java.exe','testhost.exe')
+WRIT=('appdata','\\temp\\','desktop','downloads','programdata','d:\\','c:\\install','k:\\')
+def generic_inj(key):
+    """Узагальнене правило ПІСЛЯ промаху по LK (рев'ю нових пар 2026-11-21, порадник); причина починається з 'generic:'."""
+    inj,ip,tp=key[0],key[1],key[2]
+    unk='unknown process' in tp
+    tl=tp.rsplit('\\',1)[-1]
+    root=lambda x: x.rsplit('\\',1)[0] if '\\' in x else ''
+    if not unk and tl in SENS: return ('S','generic: %s -> %s (sensitive system target)'%(inj,tl))
+    if not unk and tl in SHELL: return ('U','generic: %s -> shell/LOLBin target %s'%(inj,tl))
+    if inj=='?' and not unk: return ('U','generic: unknown injector -> %s'%tl)
+    if inj=='?': return ('U','generic: unknown->unknown')
+    if not unk and tp!=ip:
+        rt=root(ip)
+        deep=rt.startswith(('c:\\program files','c:\\programdata\\')) and rt.count('\\')>=3 and not any(w in rt for w in WRIT[:3]+('c:\\windows',))
+        shared=(root(tp)==rt or root(root(tp))==root(rt)) and deep
+        debug=(inj=='devenv.exe' and 'microsoft visual studio' in ip) or (inj=='py.exe' and '\\python\\launcher\\' in ip)
+        wps=('kingsoft\\wps office' in ip and 'kingsoft\\wps office' in tp)  # так само, як LK трактує WPS
+        if shared or debug or wps: return ('B','generic: injector and target share one install root (%s -> %s)'%(inj,tl))
+        return ('U','generic: cross-product target %s -> %s'%(inj,tl))
+    if inj in HOSTS: return ('U','generic: code host %s, what it ran is not in evidence'%inj)
+    if any(w in ip for w in WRIT): return ('U','generic: injector from user-writable path (%s), target unresolved'%inj)
+    if ip.startswith(('c:\\windows\\','c:\\program files')): return ('B','generic: injector from system/install path (%s), target unresolved or own'%inj)
+    return ('U','generic: injector %s from non-standard path, target unresolved'%inj)
 def row_label(e,lens):
     d=lo(e); k=set(d)
     if 'injector_path' in k or 'injector' in k:
         key=tuple(norm_value(d.get(x,'')) if x in d else '?' for x in ('injector','injector_path','target_path'))+(norm_value(d['target_proc']) if 'target_proc' in d else '',)
-        key=(key[0] if key[0]!='' else '?',)+tuple(scrub(x) for x in key[1:])
+        key=(key[0] if key[0]!='' else '?',)+tuple(scrub(x).replace('<unknown process>','&lt;unknown process&gt;') for x in key[1:])
         if key in LK: return tuple(LK[key])
         # fallback: ignore target_proc
         for kk,v in LK.items():
             if kk[:3]==key[:3]: return tuple(v)
-        return ('X','injector row not in reviewed table')
+        return generic_inj(key)
     if 'beacon_count' in k:
         app=str(d.get('app','')); cat=str(d.get('category','')).lower()
+        if cat=='parked': return ('U','parked-domain category on CDN IPs; seen across 7 different hosts, 1-19 beacons each (advisor 2026-11-21)')
         if any(b in cat for b in BAD_CAT): return ('S','beacon category '+cat)
         if app in('incomplete','insufficient-data','unknown-tcp','unknown-udp','unknown-p2p','not-applicable') or cat in('insufficient-content',):
             return ('U','beacon to unclassified app (%s)'%app) if lens.startswith('UC-ME Network C2') else ('N','unclassified-app beacon row in a composite case (context only)')
@@ -1671,6 +1698,25 @@ def row_label(e,lens):
         if isint(sip) and isint(dip) and (ut>=10 or up>=20): return ('S','internal host sweeping/scanning internal targets (%d targets, %d ports)'%(ut,up))
         if isint(sip) and (ut>=50 or up>=100): return ('U','internal host fan-out to many external targets/ports (%d/%d)'%(ut,up))
         return ('B','few targets/ports; deny/traffic context')
+    if 'server_class' in k:  # UC-05-1 DNS-рядки (пороги з prompts/uc05_dns.md: >300 B/запит і >=50 запитів = тунель)
+        bpq=f(d.get('bytes_per_query')); q=f(d.get('queries')); dst=str(d.get('dns_dst',''))
+        if bpq>300 and q>=50: return ('S','DNS tunnelling signature (%d B/query over %d queries)'%(bpq,q))
+        if str(d.get('server_class'))=='unclassified': return ('B','public DNS root server, host does own recursion') if dst=='198.41.0.4' else ('U','query to unclassified public DNS server %s'%dst)
+        if dst.startswith('172.17.') or dst.startswith('172.20.') or dst.startswith('172.18.'): return ('U','internal-unlisted DNS server %s inside own ranges (is it missing from the approved list?)'%dst)
+        return ('B','internal-unlisted DNS destination %s outside own ranges (home router / VPN leftover)'%dst)
+    if 'target_ip' in k and 'total_bytes_sent' in k:  # трафік по призначеннях (67503539.aql)
+        app=str(d.get('app',''))
+        if app in('incomplete','insufficient-data','unknown-tcp','unknown-udp','unknown-p2p'): return ('U','per-destination traffic, unclassified app')
+        return ('B','per-destination traffic, recognized app (%s)'%app)
+    if 'threat_name' in k and 'target_ip' in k:  # R2L: дію PA в рядку немає -> не M
+        return ('U','inbound threat signature %s; firewall action not in saved row'%str(d.get('threat_name'))[:40])
+    if 'dest' in k and 'event' in k and 'sessions' in k:
+        app=str(d.get('app',''))
+        return ('U','single traffic row to port %s app %s'%(d.get('port'),app)) if app.startswith('unknown') else ('B','traffic row of recognized app')
+    if 'eventname' in k and 'destinationport' in k and 'rawpayload' not in k:
+        en=str(d['eventname']).lower()
+        if en.startswith(('excessive firewall denies','uc-')): return ('N','rule-trigger context event')
+        if 'blocked a connection' in en or 'denied' in en: return ('B','host firewall block event')
     if 'activity' in k:
         a=str(d['activity']).lower(); proc=str(d.get('proc','')).lower()
         if 'turla' in a or 'ioc' in a: return ('S','IOC detection '+a[:40])
@@ -1684,11 +1730,15 @@ def row_label(e,lens):
             if proc in('powershell.exe','cmd.exe','csc.exe','mshta.exe','wscript.exe','cscript.exe'): return ('U',a+' by '+proc+' in decode chain (command line unseen)')
             if any(x in pp for x in('program files','\\windows\\','kingsoft','onedrive','windowsapps','\\hp\\','xerox','chromehost')): return ('B',a+' by installed app '+proc[:24])
             return ('U',a+' by '+proc[:24]+' from non-standard path')
+        pp=str(d.get('proc_path','')).lower()
+        if proc in('rundll32.exe','powershell.exe','cmd.exe','csc.exe','mshta.exe','wscript.exe','cscript.exe','regsvr32.exe'): return ('U','generic: activity %s by LOLBin %s'%(a[:40],proc))
+        if str(d.get('host','')).lower().startswith('custom rule engine'): return ('N','rule-trigger context row (Custom Rule Engine)')
+        if a in('network connection detected','dns query'): return ('B','generic: %s from system/install path'%a) if pp.startswith(('c:\\windows\\','c:\\program files')) else ('U','generic: %s from non-standard path'%a)
         return ('X','unclassified activity '+a[:30])
     if 'eventname' in k and 'rawpayload' in k:
         en=str(d['eventname']).lower()
         if any(x in en for x in ('mimikatz','ransom','cobalt','turla','ioc')): return ('S','CRE event '+en[:40])
-        if str(d.get('logsourcetype','')).lower()=='custom rule engine' or en.startswith(('process created a thread','excessive firewall denies','uc-0','local tcp scanner','irc connections','abnormal parent')): return ('N','rule-trigger context event (Custom Rule Engine)')
+        if str(d.get('logsourcetype','')).lower()=='custom rule engine' or str(d.get('logsource','')).lower().startswith('custom rule engine') or en.startswith(('process created a thread','excessive firewall denies','uc-0','local tcp scanner','irc connections','abnormal parent')): return ('N','rule-trigger context event (Custom Rule Engine)')
         if en=='createremotethread':
             raw=str(d.get('rawpayload',''))
             a=re.search(r'SourceImage: (.*?) TargetProcessGuid',raw); b=re.search(r'TargetImage: (.*?) NewThreadId',raw)
@@ -1699,6 +1749,7 @@ def row_label(e,lens):
                 for kk,v in LK.items():
                     if kk[:3]==key[:3] or (kk[0]==key[0] and kk[1]==key[1] and kk[3]==key[3]): return tuple(v)
                 spl=sp.lower(); tl=tp_.rsplit('\\',1)[-1].lower()
+                if sp.rsplit('\\',1)[-1].lower()=='dwm.exe' and tl=='csrss.exe': return ('U','raw Sysmon: dwm.exe -> csrss.exe, routine Desktop Window Manager OS behaviour (advisor 2026-11-21)')
                 if tl in('lsass.exe','winlogon.exe','csrss.exe','services.exe','smss.exe','wininit.exe'): return ('S','raw Sysmon: %s -> %s (sensitive system target), injector not in reviewed table'%(sp.rsplit('\\',1)[-1],tl))
                 if tl in('cmd.exe','powershell.exe','wscript.exe','mshta.exe') : return ('U','raw Sysmon: %s -> %s, injector not in reviewed table'%(sp.rsplit('\\',1)[-1],tl))
                 own=tp_.lower()==sp.lower() or 'unknown process' in tp_.lower()
@@ -1755,8 +1806,8 @@ def main(db, out):
         if r is None:
             continue
         (w, reason), cnt = r
-        lab, cl, txt = {"S": ("review", "suspicious", "HYPOTHESIS: " + reason), "U": ("close", "insufficient_data", reason),
-                        "B": ("close", "benign", reason), "M": ("close", "malicious", reason)}.get(w, ("close", "insufficient_data", "only rule-trigger (CRE) events in saved evidence; the offense chain itself is not in the record"))
+        lab, cl, txt = {"S": ("tier2", "suspicious", "HYPOTHESIS: " + reason), "U": ("tier2", "doubtful", reason),
+                        "B": ("close", "benign", reason), "M": ("close", "malicious", reason)}.get(w, ("tier2", "doubtful", "only rule-trigger (CRE) events in saved evidence; the offense chain itself is not in the record"))
         res.append([u, lab + "|" + cl, "rows %s; %s" % (dict(cnt), txt)])
     json.dump(res, open(out, "w"), ensure_ascii=False)
     print(len(res), collections.Counter(x[1] for x in res))
