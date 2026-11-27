@@ -20,3 +20,8 @@ close|benign 2314, close|malicious 4, tier2|doubtful 4168, tier2|suspicious 1 (2
 
 ## Cortex
 Список виключень (allow list) скорочено 29→6 (лишились підписані), нотатка в проекті Palo Alto.
+
+## Оновлення чисел на 2026-11-27 (фінал збору, ранок п'ятниці)
+Збір тривав до ранку 27.11, нічні проходи 25–27.11 (суддя — порадник Fable, Vertex не використовувався). Прод-база `ai_dataset.db`: 11353 унікальні випадки (2026-11-19 → 2026-11-27 04:01), мітки: close|benign 3721, close|malicious 8, tier2|doubtful 7617, tier2|suspicious 7; нових без мітки лише ті, що надійшли після останнього знімка. Для навчання «закривати» брати лише `close|*` (3729 рядків; `close|malicious` лише 8 — класифікатор відокремлює benign від doubtful, не malicious). `human_label` не чіпали. Файл вибіркової перевірки: `~/ai-dataset-review/human_review_20261127.md` (розбіжностей з рішенням моделі 14, збігів 3720).
+
+Відкриті спостереження, що випливають із міток tier2|suspicious: кластер порту 22224 (proxy-avoidance IP DigitalOcean/Vultr) на трьох хостах (172.17.107.227, 172.17.100.153, 172.17.97.183) — перевірити розширення браузера; патерн ADM06 на 172.17.64.109; два спрацювання IOC «Turla URL Host» (TEH107 claude.exe, LPS08 chrome.exe) — потрібен домен із DNS-запиту; кандидати у правила розмітки: «Successful Login From a Compromised Host», `multistage_temp_shared_chain`, `nvdisplay.container.exe -> csrss.exe`.
