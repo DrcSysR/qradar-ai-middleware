@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import datetime
 import hashlib
+import html
 import json
 import logging
 import os
@@ -731,6 +732,101 @@ def offense_events(cfg: dict, oid: str, limit: int = 15) -> list:
     return []
 
 
+PROMPTS_FILE = os.path.join(BASE_DIR, "prompts.json")
+QUERIES_DIR = os.path.join(BASE_DIR, "queries")
+EVIDENCE_LABELS = {"Hostname": "Хост", "Host": "Хост", "Injector": "Процес-ініціатор", "Injector_Path": "Шлях ініціатора",
+                   "Target_Proc": "Ціль", "Target_Path": "Шлях цілі", "Acct": "Акаунт", "Proc": "Процес", "Proc_Path": "Шлях процесу",
+                   "Events": "Подій", "Src_IP": "Джерело", "Target_IP": "Призначення", "Dest": "Призначення", "Port": "Порт",
+                   "App": "Застосунок", "Category": "Категорія", "Activity": "Активність", "LogSource": "Джерело логів"}
+EVIDENCE_SKIP = {"Lens", "RawPayload"}
+
+
+def _strip_aql_comments(aql: str) -> str:
+    """Ariel не приймає `--` коментарі; вирізаємо їх поза лапками (копія app._strip_aql_comments)."""
+    out = []
+    for line in aql.splitlines():
+        in_s = in_d = False
+        cut = None
+        for i, c in enumerate(line):
+            if c == "'" and not in_d:
+                in_s = not in_s
+            elif c == '"' and not in_s:
+                in_d = not in_d
+            elif c == "-" and not in_s and not in_d and line[i + 1:i + 2] == "-":
+                cut = i
+                break
+        out.append(line[:cut].rstrip() if cut is not None else line)
+    return "\n".join(out)
+
+
+def _run_aql(cfg: dict, aql: str, polls: int = 15) -> list | None:
+    """Один Ariel-пошук; None = помилка/таймаут (відрізняємо від порожнього результату)."""
+    base = str(cfg.get("qradar_url") or "").rstrip("/")
+    sid = ""
+    try:
+        r = requests.post(f"{base}/api/ariel/searches", data={"query_expression": aql}, verify=False, timeout=30, headers=qr_headers(cfg))
+        r.raise_for_status()
+        sid = r.json()["search_id"]
+        for _ in range(polls):
+            time.sleep(2)
+            st = requests.get(f"{base}/api/ariel/searches/{sid}", verify=False, timeout=30, headers=qr_headers(cfg)).json()
+            if st.get("status") == "COMPLETED":
+                return requests.get(f"{base}/api/ariel/searches/{sid}/results", verify=False, timeout=30, headers=qr_headers(cfg)).json().get("events") or []
+            if st.get("status") in ("ERROR", "CANCELED"):
+                return None
+    except Exception as e:
+        log.warning(f"run_aql: {type(e).__name__}")
+    finally:
+        if sid:
+            try:
+                requests.delete(f"{base}/api/ariel/searches/{sid}", verify=False, timeout=15, headers=qr_headers(cfg))
+            except Exception:
+                pass
+    return None
+
+
+def offense_evidence(cfg: dict, o: dict, rule_names: list, limit: int = 8) -> tuple:
+    """Конкретика по офенсу: AQL тієї ж «лінзи», що й у тріажі мідлваре (процес, шлях, ціль, акаунт, хост).
+    Повертає (назва_лінзи, рядки); рядки порожні при будь-якій проблемі — картка просто без секції."""
+    try:
+        import prompts_loader
+        lenses = prompts_loader.get_matched_lenses(str(o.get("description") or ""), PROMPTS_FILE, rule_names)
+        if not lenses:
+            return "", []
+        lens = lenses[0]
+        with open(os.path.join(QUERIES_DIR, lens["aql_file"]), encoding="utf-8") as f:
+            tpl = f.read()
+        end = int(o.get("last_updated_time") or 0) + 5 * 60 * 1000
+        start = max(int(o.get("start_time") or 0) - 60 * 60 * 1000, end - 24 * 60 * 60 * 1000)
+        aql = tpl.format(offense_id=int(o["id"]), time_depth=f"START {start} STOP {end}", limit=limit,
+                         source_ip="", username="")
+        aql = re.sub(r"[ \t]*\n[ \t]*", " ", _strip_aql_comments(aql)).strip()
+        rows = _run_aql(cfg, aql)
+        return lens["key"], (rows or [])[:limit]
+    except Exception as e:
+        log.warning(f"offense_evidence: {type(e).__name__}: {e}")
+        return "", []
+
+
+def evidence_text(row: dict) -> str:
+    parts = []
+    for k, v in row.items():
+        if k in EVIDENCE_SKIP:
+            continue
+        sv = html.unescape(str(v if v is not None else "")).strip()
+        if not sv or sv in ("None", "0 distinct", "0", "0.0") and k != "Events":
+            continue
+        sv = re.sub(r"^\d+ distinct: ", "", sv)
+        if sv.endswith(".0") and sv[:-2].isdigit():
+            sv = sv[:-2]
+        parts.append(f"<b>{q(EVIDENCE_LABELS.get(k, k))}</b>: {q(sv)[:160]}")
+    return "<br>".join(parts)[:480]
+
+
+def evidence_widgets(rows: list) -> list:
+    return [{"textParagraph": {"text": evidence_text(r)}} for r in rows if evidence_text(r)]
+
+
 def offense_detail_card(cfg: dict, oid: str) -> tuple:
     d = offense_data(cfg, oid)
     o = d["o"]
@@ -748,6 +844,10 @@ def offense_detail_card(cfg: dict, oid: str) -> tuple:
             kv(f"Джерела ({o.get('source_count')})", ", ".join(d["src"])),
             kv(f"Цілі ({o.get('local_destination_count')} локальних, {o.get('remote_destination_count')} віддалених)", ", ".join(d["dst"])),
             kv(f"Користувачі: {o.get('username_count')}", ""), kv("Правила", "; ".join(str(x) for x in d["rules"]))]}]
+    lens_key, ev_rows = offense_evidence(cfg, o, d["rules"])
+    ev_w = evidence_widgets(ev_rows)
+    if ev_w:
+        secs.append({"header": f"Конкретика ({len(ev_w)} з подій; лінза «{q(lens_key)[:60]}»)", "widgets": ev_w[:8]})
     t = db_safe("SELECT verdict, score FROM offenses WHERE offense_id=?", (int(oid),))
     if t and t[0][0]:
         secs.append({"header": "🤖 Автоматичний розбір", "widgets": [kv("Оцінка моделі", f"{t[0][0]} (score {t[0][1]})")]})
@@ -835,10 +935,11 @@ def investigate_offense(cfg: dict, oid: str):
     d = offense_data(cfg, oid)
     ev = offense_events(cfg, oid)
     o = d["o"]
+    _lens, ev_rows = offense_evidence(cfg, o, d["rules"], 12)
     head = {k: o.get(k) for k in ("id", "description", "magnitude", "severity", "relevance", "credibility", "offense_source",
                                   "event_count", "categories", "source_network", "username_count")}
     head.update(rules=d["rules"], sources=d["src"], destinations=d["dst"])
-    prompt = "ДАНІ:\n" + json.dumps({"offense": head, "events_sample": ev}, ensure_ascii=False)[:14000]
+    prompt = "ДАНІ:\n" + json.dumps({"offense": head, "evidence": ev_rows, "events_sample": ev}, ensure_ascii=False)[:14000]
     facts = [kv("Magnitude", f"{mag_icon(o.get('magnitude'))} {o.get('magnitude')} · подій: {o.get('event_count')}"),
              kv("Джерело", o.get("offense_source"))]
     return verdict_card("off", oid, f"Офенс #{oid}", q(o.get("description"))[:100],
