@@ -791,7 +791,7 @@ def _lens_rows(cfg: dict, o: dict, lens: dict, limit: int) -> list:
         with open(os.path.join(QUERIES_DIR, lens["aql_file"]), encoding="utf-8") as f:
             tpl = f.read()
         end = int(o.get("last_updated_time") or 0) + 5 * 60 * 1000
-        start = max(int(o.get("start_time") or 0) - 60 * 60 * 1000, end - 24 * 60 * 60 * 1000)
+        start = max(int(o.get("start_time") or 0) - 60 * 60 * 1000, end - 96 * 60 * 60 * 1000)
         aql = tpl.format(offense_id=int(o["id"]), time_depth=f"START {start} STOP {end}", limit=limit,
                          source_ip="", username="")
         aql = re.sub(r"[ \t]*\n[ \t]*", " ", _strip_aql_comments(aql)).strip()

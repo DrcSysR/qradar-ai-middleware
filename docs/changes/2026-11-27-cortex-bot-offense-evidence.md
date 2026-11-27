@@ -13,3 +13,9 @@
 - Додає до відкриття картки до ~30 с на AQL (картка будується в окремому потоці).
 - Перевірено читанням на mdlwr01 без деплою; у бот потрапить після пушу і рестарту сервісу `cortex_bot`.
 - `autoupdate.sh`: `cortex-bot` додано в `EXTRA_SERVICES` (try-restart після деплою) — раніше після пушу його треба було перезапускати вручну.
+
+## Додано пізніше 27.11: лінза lsass / credential dumping
+- `queries/lsass_credential_access.aql` + 3 ключі в `prompts.json` (`Thread Creation into lsass Process`, `Process Created a Thread into lsass Process`, `Credential Dumping Tool`) → промпт `remote_thread_injection.md` (FIRST CHECK про lsass там уже є), assignee як у сусідніх, **без** `close_on_empty` (порожній результат на lsass = «невідомо», а не «чисто»). AQL: Sysmon CreateRemoteThread із ціллю `lsass.exe`, мінус Sysmon і cyserver.exe лише за повним шляхом.
+- Побічний ефект для тріажу мідлваре: офенси з цими правилами тепер потрапляють у чергу тріажу (раніше — лише якщо збігався інший ключ); обсяг малий (одиничні події).
+- Причина, чому рядок lsass не був видимий у картці 2286249: подія (25.11, інжектор «unknown process» → lsass.exe на TEH60) лежала поза вікном «остання доба» і мала лише 1 подію — відсікалась і вікном, і LIMIT 5 лінзи «Another Process». Вікно докази тепер до 96 год перед останнім оновленням (раніше 24 год).
+- Фільтр cortex_bot: NOT-умови по "Process Name" NULL-безпечні (перевірено на рядку з Process Name = NULL).

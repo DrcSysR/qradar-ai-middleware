@@ -175,6 +175,21 @@
         "",
         "close_on_empty"
     ],
+    "Thread Creation into lsass Process": [
+        "remote_thread_injection.md",
+        "sergii.legerko",
+        "lsass_credential_access.aql"
+    ],
+    "Process Created a Thread into lsass Process": [
+        "remote_thread_injection.md",
+        "sergii.legerko",
+        "lsass_credential_access.aql"
+    ],
+    "Credential Dumping Tool": [
+        "remote_thread_injection.md",
+        "sergii.legerko",
+        "lsass_credential_access.aql"
+    ],
     "RunDLL32 Outbound Network Connection": [
         "rundll32_outbound.md",
         "sergii.legerko",
