@@ -785,15 +785,9 @@ def _run_aql(cfg: dict, aql: str, polls: int = 15) -> list | None:
     return None
 
 
-def offense_evidence(cfg: dict, o: dict, rule_names: list, limit: int = 8) -> tuple:
-    """Конкретика по офенсу: AQL тієї ж «лінзи», що й у тріажі мідлваре (процес, шлях, ціль, акаунт, хост).
-    Повертає (назва_лінзи, рядки); рядки порожні при будь-якій проблемі — картка просто без секції."""
+def _lens_rows(cfg: dict, o: dict, lens: dict, limit: int) -> list:
+    """AQL однієї лінзи → рядки; [] при будь-якій проблемі."""
     try:
-        import prompts_loader
-        lenses = prompts_loader.get_matched_lenses(str(o.get("description") or ""), PROMPTS_FILE, rule_names)
-        if not lenses:
-            return "", []
-        lens = lenses[0]
         with open(os.path.join(QUERIES_DIR, lens["aql_file"]), encoding="utf-8") as f:
             tpl = f.read()
         end = int(o.get("last_updated_time") or 0) + 5 * 60 * 1000
@@ -801,11 +795,33 @@ def offense_evidence(cfg: dict, o: dict, rule_names: list, limit: int = 8) -> tu
         aql = tpl.format(offense_id=int(o["id"]), time_depth=f"START {start} STOP {end}", limit=limit,
                          source_ip="", username="")
         aql = re.sub(r"[ \t]*\n[ \t]*", " ", _strip_aql_comments(aql)).strip()
-        rows = _run_aql(cfg, aql)
-        return lens["key"], (rows or [])[:limit]
+        return (_run_aql(cfg, aql) or [])[:limit]
+    except Exception as e:
+        log.warning(f"lens_rows {lens.get('aql_file')}: {type(e).__name__}: {e}")
+        return []
+
+
+def offense_evidence(cfg: dict, o: dict, rule_names: list, per_lens: int = 5, max_lenses: int = 3) -> list:
+    """Конкретика по офенсу: AQL усіх зматчених «лінз» тріажу (до max_lenses; композитний офенс несе кілька правил:
+    інжект, lsass, credential dumping…). Лінзи виконуються паралельно. Повертає [(назва_лінзи, рядки)], порожні лінзи
+    відкинуто; при будь-якій проблемі — [] (картка просто без секції)."""
+    try:
+        import prompts_loader
+        from concurrent.futures import ThreadPoolExecutor
+        lenses, seen = [], set()
+        for ln in prompts_loader.get_matched_lenses(str(o.get("description") or ""), PROMPTS_FILE, rule_names):
+            if ln["aql_file"] not in seen:          # різні ключі можуть вести на той самий .aql
+                seen.add(ln["aql_file"])
+                lenses.append(ln)
+        lenses = lenses[:max_lenses]
+        if not lenses:
+            return []
+        with ThreadPoolExecutor(max_workers=len(lenses)) as ex:
+            res = list(ex.map(lambda ln: _lens_rows(cfg, o, ln, per_lens), lenses))
+        return [(ln["key"], rows) for ln, rows in zip(lenses, res) if rows]
     except Exception as e:
         log.warning(f"offense_evidence: {type(e).__name__}: {e}")
-        return "", []
+        return []
 
 
 def evidence_text(row: dict) -> str:
@@ -823,8 +839,14 @@ def evidence_text(row: dict) -> str:
     return "<br>".join(parts)[:480]
 
 
-def evidence_widgets(rows: list) -> list:
-    return [{"textParagraph": {"text": evidence_text(r)}} for r in rows if evidence_text(r)]
+def evidence_widgets(groups: list) -> list:
+    out = []
+    for key, rows in groups:
+        for i, r in enumerate(rows):
+            t = evidence_text(r)
+            if t:
+                out.append({"textParagraph": {"text": (f"<i>Лінза: {q(key)[:70]}</i><br>" if i == 0 else "") + t}})
+    return out
 
 
 def offense_detail_card(cfg: dict, oid: str) -> tuple:
@@ -844,10 +866,10 @@ def offense_detail_card(cfg: dict, oid: str) -> tuple:
             kv(f"Джерела ({o.get('source_count')})", ", ".join(d["src"])),
             kv(f"Цілі ({o.get('local_destination_count')} локальних, {o.get('remote_destination_count')} віддалених)", ", ".join(d["dst"])),
             kv(f"Користувачі: {o.get('username_count')}", ""), kv("Правила", "; ".join(str(x) for x in d["rules"]))]}]
-    lens_key, ev_rows = offense_evidence(cfg, o, d["rules"])
-    ev_w = evidence_widgets(ev_rows)
+    ev_groups = offense_evidence(cfg, o, d["rules"])
+    ev_w = evidence_widgets(ev_groups)
     if ev_w:
-        secs.append({"header": f"Конкретика ({len(ev_w)} з подій; лінза «{q(lens_key)[:60]}»)", "widgets": ev_w[:8]})
+        secs.append({"header": f"Конкретика ({len(ev_groups)} лінз, {len(ev_w)} записів)", "widgets": ev_w[:14]})
     t = db_safe("SELECT verdict, score FROM offenses WHERE offense_id=?", (int(oid),))
     if t and t[0][0]:
         secs.append({"header": "🤖 Автоматичний розбір", "widgets": [kv("Оцінка моделі", f"{t[0][0]} (score {t[0][1]})")]})
@@ -935,7 +957,7 @@ def investigate_offense(cfg: dict, oid: str):
     d = offense_data(cfg, oid)
     ev = offense_events(cfg, oid)
     o = d["o"]
-    _lens, ev_rows = offense_evidence(cfg, o, d["rules"], 12)
+    ev_rows = [{"lens": k, "rows": rows} for k, rows in offense_evidence(cfg, o, d["rules"], 8)]
     head = {k: o.get(k) for k in ("id", "description", "magnitude", "severity", "relevance", "credibility", "offense_source",
                                   "event_count", "categories", "source_network", "username_count")}
     head.update(rules=d["rules"], sources=d["src"], destinations=d["dst"])

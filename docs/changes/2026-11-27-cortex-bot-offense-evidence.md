@@ -9,6 +9,7 @@
 Офенс 2286249 (TEH60, «Process Created a Thread into Another Process … lsass …»): у картці видно t400.exe (C:\TRUMPF.NET\…\t400.exe), cmd.exe (SysWOW64), Greenshot, ProgrammingSuiteStart, Telegram, Totalcmd; акаунт volodymyr.bondar; цілі «unknown process».
 
 ## Обмеження
-- Показується лише перша лінза (за пріоритетом prompts.json); композитний офенс з іншими лінзами (lsass, C2) цими рядками не охоплений.
+- Оновлення того ж дня: показуються до 3 зматчених лінз (паралельний AQL, до 5 рядків на лінзу, лінзи з тим самим .aql зливаються); для 2286249 це «Another Process» + «UC-ME Network C2 Beaconing». Лінзи без рядків не показуються; правила без своєї лінзи в prompts.json (напр. сам «Thread Creation into lsass») не охоплені.
 - Додає до відкриття картки до ~30 с на AQL (картка будується в окремому потоці).
 - Перевірено читанням на mdlwr01 без деплою; у бот потрапить після пушу і рестарту сервісу `cortex_bot`.
+- `autoupdate.sh`: `cortex-bot` додано в `EXTRA_SERVICES` (try-restart після деплою) — раніше після пушу його треба було перезапускати вручну.

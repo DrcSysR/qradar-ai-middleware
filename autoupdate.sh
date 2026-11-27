@@ -17,7 +17,7 @@
 APP_DIR="/opt/qradar-middleware"
 LOG_FILE="$APP_DIR/autoupdate.log"
 SERVICE="qradar-middleware"
-EXTRA_SERVICES="netdiag-collector netdiag-bot"
+EXTRA_SERVICES="netdiag-collector netdiag-bot cortex-bot"
 HEALTH_URL="http://127.0.0.1:5000/"
 HEALTH_TIMEOUT=10
 HEALTH_RETRIES=6
