@@ -77,6 +77,10 @@ DEFAULTS = {
     "cortexbot_ai_model": "",
     "cortexbot_cortex_mail_map": {},          # Chat email -> assignee mail in Cortex, when they differ
     "cortexbot_qradar_user_map": {},          # Chat email -> QRadar username, when the emails differ                 # empty = vertex_deep from config.json
+    # Стан хмари Palo Alto (Statuspage JSON, без авторизації): регіон — підрядок у назві компонента
+    "cortexbot_pan_status_url": "https://status.paloaltonetworks.com/api/v2/summary.json",
+    "cortexbot_pan_region": "Netherlands",
+    "cortexbot_pan_maint_days": 7,            # які заплановані обслуговування показувати наперед
 }
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
@@ -992,6 +996,111 @@ def verdict_card(kind: str, tid: str, title: str, sub: str, v: dict | None, n: i
 
 
 # ============================================================================ картки
+# ============================================================================ стан хмари Palo Alto
+PAN_ICON = {"operational": "✅", "degraded_performance": "🟡", "partial_outage": "🟠", "major_outage": "🔴",
+            "under_maintenance": "🔧"}
+PAN_UA = {"operational": "працює", "degraded_performance": "повільно", "partial_outage": "частковий збій",
+          "major_outage": "збій", "under_maintenance": "обслуговування"}
+PAN_IND = {"none": "✅ Усе працює", "minor": "🟡 Частково погіршено", "major": "🟠 Серйозний збій",
+           "critical": "🔴 Критичний збій", "maintenance": "🔧 Обслуговування"}
+_pan_cache: dict = {"ts": 0.0, "data": None}
+_pan_lock = threading.Lock()
+
+
+def pan_summary(cfg: dict) -> dict:
+    """summary.json зі status.paloaltonetworks.com; кеш 60 с, щоб «Оновити» не смикало сторінку частіше."""
+    with _pan_lock:
+        if _pan_cache["data"] is not None and time.time() - _pan_cache["ts"] < 60:
+            return _pan_cache["data"]
+    r = requests.get(cfg.get("cortexbot_pan_status_url") or DEFAULTS["cortexbot_pan_status_url"], timeout=20, headers={"User-Agent": "cortex-bot"})
+    r.raise_for_status()
+    data = r.json()
+    if not isinstance(data, dict) or not isinstance(data.get("components"), list):
+        raise ValueError("unexpected statuspage payload")
+    with _pan_lock:
+        _pan_cache.update(ts=time.time(), data=data)
+    return data
+
+
+def _pan_dt(s: str) -> str:
+    try:
+        from zoneinfo import ZoneInfo
+        d = datetime.datetime.fromisoformat(str(s).replace("Z", "+00:00"))
+        return d.astimezone(ZoneInfo("Europe/Kyiv")).strftime("%d.%m %H:%M")
+    except (TypeError, ValueError):
+        return "—"
+
+
+def pan_status_card(cfg: dict) -> tuple:
+    s = pan_summary(cfg)
+    region = str(cfg.get("cortexbot_pan_region") or "Netherlands")
+    comps = [c for c in s["components"] if isinstance(c, dict)]
+    by_id = {c.get("id"): c for c in comps}
+    leaf = [c for c in comps if not c.get("group")]
+
+    def gname(c):
+        return (by_id.get(c.get("group_id")) or {}).get("name") or c.get("name", "?")
+
+    def line(c, with_region=True):
+        st = c.get("status", "")
+        name = f"{gname(c)} · {c.get('name', '?')}" if with_region else gname(c)
+        return f"{PAN_ICON.get(st, '❔')} {html.escape(name)}" + ("" if st == "operational" else f" — <b>{PAN_UA.get(st, st)}</b>")
+
+    ind = (s.get("status") or {}).get("indicator", "")
+    upd = _pan_dt((s.get("page") or {}).get("updated_at", ""))
+
+    # --- загальний стан: що не operational, по всіх регіонах
+    bad = [c for c in leaf if c.get("status") != "operational"]
+    g_lines = [line(c) for c in sorted(bad, key=lambda c: (gname(c), c.get("name", "")))]
+    incs = [i for i in s.get("incidents") or [] if isinstance(i, dict)]
+    now = datetime.datetime.now(datetime.timezone.utc)
+    horizon = now + datetime.timedelta(days=float(cfg.get("cortexbot_pan_maint_days") or 7))
+    maint = []
+    for m in s.get("scheduled_maintenances") or []:
+        try:
+            start = datetime.datetime.fromisoformat(str(m.get("scheduled_for")).replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if m.get("status") == "in_progress" or start <= horizon:
+            maint.append(m)
+    gen = [{"textParagraph": {"text": f"<b>{PAN_IND.get(ind, html.escape(str((s.get('status') or {}).get('description', ind))))}</b>"
+                                      f" · компонентів із проблемами: {len(bad)} з {len(leaf)}"}}]
+    if g_lines:
+        more = f"\n… і ще {len(g_lines) - 15}" if len(g_lines) > 15 else ""
+        gen.append({"textParagraph": {"text": "\n".join(g_lines[:15]) + more}})
+    for i in incs[:5]:
+        gen.append(kv(f"Інцидент · {i.get('status', '')} · з {_pan_dt(i.get('created_at'))}", i.get("name", "")))
+
+    # --- регіон
+    reg = [c for c in leaf if region.lower() in str(c.get("name", "")).lower()]
+    reg_ids = {c.get("id") for c in reg}
+    reg_bad = [c for c in reg if c.get("status") != "operational"]
+    rw = [{"textParagraph": {"text": (f"<b>✅ Усі {len(reg)} компонентів працюють</b>" if reg and not reg_bad else
+                                      f"<b>⚠️ З проблемами: {len(reg_bad)} з {len(reg)}</b>" if reg else
+                                      f"Компонентів із «{html.escape(region)}» у назві не знайдено")}}]
+    if reg:
+        rw.append({"textParagraph": {"text": "\n".join(line(c, False) for c in sorted(reg, key=gname))}})
+    for i in incs:
+        if reg_ids & {c.get("id") for c in i.get("components") or []}:
+            rw.append(kv(f"🚨 Інцидент · {i.get('status', '')} · з {_pan_dt(i.get('created_at'))}", i.get("name", "")))
+    reg_m = [m for m in maint if reg_ids & {c.get("id") for c in m.get("components") or []}]
+    for m in sorted(reg_m, key=lambda m: str(m.get("scheduled_for")))[:5]:
+        rw.append(kv(f"🔧 {'триває' if m.get('status') == 'in_progress' else 'заплановано'} · "
+                     f"{_pan_dt(m.get('scheduled_for'))} – {_pan_dt(m.get('scheduled_until'))}", m.get("name", "")))
+    if not reg_m:
+        rw.append({"textParagraph": {"text": f"Запланованих обслуговувань на {int(float(cfg.get('cortexbot_pan_maint_days') or 7))} дн. немає."}})
+
+    sections = [
+        {"header": f"Регіон: {region}", "widgets": rw},
+        {"header": "Загальний стан (усі регіони)", "collapsible": len(gen) > 3, "uncollapsibleWidgetsCount": 2, "widgets": gen},
+        {"widgets": [{"buttonList": {"buttons": [pbutton("Оновити", "s_pan", None, True, "refresh"),
+                                                 link_button("status.paloaltonetworks.com", "https://status.paloaltonetworks.com"),
+                                                 pbutton("Меню", "home")]}}]},
+    ]
+    title = f"Palo Alto Cloud · {region}: " + ("✅" if reg and not reg_bad else "⚠️")
+    return card("pan_status", "Стан хмари Palo Alto", f"оновлено сторінкою {upd} (Київ)", sections), title
+
+
 def button(text: str, fn: str, icon: str | None = None, filled: bool = False) -> dict:
     b = {"text": text, "onClick": {"action": {"function": fn}}}
     if icon:
@@ -1015,6 +1124,8 @@ def home() -> dict:
                         button("Мої офенси", "r_qr_open", "shield", True),
                         button("Усі відкриті", "r_qr_all", "list"),
                         button("Що розібрала модель", "r_qr_triage", "psychology")]}}]},
+                    {"header": "Хмара Palo Alto", "widgets": [{"buttonList": {"buttons": [
+                        button("Стан сервісів (Нідерланди + загальний)", "s_pan", "cloud")]}}]},
                     {"widgets": [{"buttonList": {"buttons": [button("Останній звіт 09:30", "r_last", "description")]}},
                                  {"textParagraph": {"text": "Кейси й офенси відкриваються списком із кнопками: Деталі · Дорозслідувати (аналіз моделі, нічого не змінює) · Закрити (з підтвердженням і записом у журнал)."}}]},
                 ]}}]}
@@ -1053,6 +1164,8 @@ async def run_action(cfg: dict, fn: str, params: dict, space: str, thread: str, 
         elif fn in ("r_qr_open", "r_qr_all"):
             res = await asyncio.to_thread(offense_list_card, cfg, max(0, int(params.get("offset", "0") or 0)), email,
                                           "mine" if fn == "r_qr_open" else "all")
+        elif fn == "s_pan":
+            res = await asyncio.to_thread(pan_status_card, cfg)
         elif fn == "d_case":
             res = await asyncio.to_thread(case_detail_card, cfg, kind_id)
         elif fn == "d_off":
@@ -1082,7 +1195,8 @@ async def run_action(cfg: dict, fn: str, params: dict, space: str, thread: str, 
 
 
 ACTION_FNS = {"r_review": "мої кейси Cortex", "r_review_all": "усі нові кейси Cortex", "r_qr_open": "мої офенси QRadar", "r_qr_all": "усі відкриті офенси QRadar", "d_case": "деталі кейсу", "d_off": "деталі офенса",
-              "i_case": "дорозслідування кейсу", "i_off": "дорозслідування офенса", "x_case": "закриття кейсу", "x_off": "закриття офенса"}
+              "i_case": "дорозслідування кейсу", "i_off": "дорозслідування офенса", "x_case": "закриття кейсу", "x_off": "закриття офенса",
+              "s_pan": "стан хмари Palo Alto"}
 
 
 def dialog_status(msg: str) -> dict:

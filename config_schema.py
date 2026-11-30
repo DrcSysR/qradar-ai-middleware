@@ -154,6 +154,9 @@ SCHEMA = {
     "cortexbot_ai_model":             (str,  ""),
     "cortexbot_cortex_mail_map":      (dict, {}),
     "cortexbot_qradar_user_map":      (dict, {}),
+    "cortexbot_pan_status_url":       (str,  "https://status.paloaltonetworks.com/api/v2/summary.json"),
+    "cortexbot_pan_region":           (str,  "Netherlands"),
+    "cortexbot_pan_maint_days":       (NUM,  7),
 
     # Поріг РОЗБЛОКУВАННЯ (зняття IP із refset на FP-вердикті) — свідомо окремий і
     # нижчий за поріг авто-закриття 0.6. Закрити офенс і розблокувати файрвол мають
