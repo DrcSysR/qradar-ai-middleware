@@ -205,15 +205,6 @@ def test_deleted_is_card_action_not_text_report():
     assert "r_deleted" in cb.ACTION_FNS and "r_deleted" not in cb.REPORTS
 
 
-def test_report_last_strips_service_lines_and_flags_age(tmp_path, monkeypatch):
-    f = tmp_path / "last.txt"
-    f.write_text("# надіслано 2026-11-19 09:44:43, частин: 2\n\nперший рядок\n\n----- наступне повідомлення -----\n\n" + "x" * 900 + "\n",
-                 encoding="utf-8")
-    old = os.path.getmtime(f) - 13 * 86400
-    os.utime(f, (old, old))
-    monkeypatch.setattr(cb, "LAST_REPORT", str(f))
-    out = cb.report_last(cfg())
-    assert out.startswith("*Останній звіт 09:30 — від ")
-    assert "13 дн" in out and "більше не формується" in out
-    assert "# надіслано" not in out and "наступне повідомлення" not in out
-    assert max(len(l) for l in out.split("\n")) <= 600
+def test_last_report_button_removed():
+    assert "r_last" not in cb.REPORTS and not hasattr(cb, "report_last")
+    assert "r_last" not in json.dumps(cb.home(), ensure_ascii=False)

@@ -41,7 +41,6 @@ import chat_auth
 BASE_DIR = "/opt/qradar-middleware"
 CONFIG_FILE = os.path.join(BASE_DIR, "config.json")
 DB_PATH = os.path.join(BASE_DIR, "ai_state.db")
-LAST_REPORT = os.path.join(BASE_DIR, "cortex_last_report.txt")
 LOG_FILE = os.path.join(BASE_DIR, "cortex_bot.log")
 
 _h = RotatingFileHandler(LOG_FILE, maxBytes=2_000_000, backupCount=3) if os.access(BASE_DIR, os.W_OK) \
@@ -389,30 +388,9 @@ def report_qr_triage(cfg: dict) -> str:
     return "\n".join(lines)
 
 
-def report_last(cfg: dict) -> str:
-    try:
-        with open(LAST_REPORT, encoding="utf-8") as fh:
-            raw = fh.read()[:60000]
-        mtime = os.path.getmtime(LAST_REPORT)
-    except OSError:
-        return "Останній звіт ще не збережено."
-    age_days = int((time.time() - mtime) / 86400)
-    body = []
-    for ln in raw.split("\n"):
-        if ln.startswith("# надіслано") or ln.strip().startswith("----- наступне повідомлення"):
-            continue
-        body.append(ln if len(ln) <= 600 else ln[:597] + "…")
-    text = re.sub(r"\n{3,}", "\n\n", "\n".join(body)).strip()
-    stamp = datetime.datetime.fromtimestamp(mtime).strftime("%d.%m.%Y %H:%M")
-    warn = (f"\n⚠️ _Звіту вже {age_days} дн: автоматичний звіт 09:30 більше не формується, показано останній збережений._"
-            if age_days >= 2 else "")
-    return f"*Останній звіт 09:30 — від {stamp}*{warn}\n\n{text}"
-
-
 REPORTS = {
     "r_closed": ("закрито автотріажем (Cortex)", report_closed),
     "r_qr_triage": ("що розібрала модель (QRadar)", report_qr_triage),
-    "r_last": ("останній звіт 09:30", report_last),
 }
 
 
@@ -1181,8 +1159,7 @@ def home() -> dict:
                         button("Що розібрала модель", "r_qr_triage", "psychology")]}}]},
                     {"header": "Хмара Palo Alto", "widgets": [{"buttonList": {"buttons": [
                         button("Стан сервісів (Нідерланди + загальний)", "s_pan", "cloud")]}}]},
-                    {"widgets": [{"buttonList": {"buttons": [button("Останній звіт 09:30", "r_last", "description")]}},
-                                 {"textParagraph": {"text": "Кейси й офенси відкриваються списком із кнопками: Деталі · Дорозслідувати (аналіз моделі, нічого не змінює) · Закрити (з підтвердженням і записом у журнал)."}}]},
+                    {"widgets": [{"textParagraph": {"text": "Кейси й офенси відкриваються списком із кнопками: Деталі · Дорозслідувати (аналіз моделі, нічого не змінює) · Закрити (з підтвердженням і записом у журнал)."}}]},
                 ]}}]}
 
 
