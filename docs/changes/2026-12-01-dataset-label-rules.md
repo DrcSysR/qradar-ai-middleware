@@ -7,8 +7,8 @@
 
 1. **GPU-утиліти драйвера → csrss.exe = `close|benign`.** Стосується `igfxEM.exe` (`C:\Windows\System32`) і
    `NVDisplay.Container.exe` (DriverStore або `Program Files\NVIDIA Corporation`). Підстава — вердикт користувача
-   23.11 по igfxEM на MST89 (хибне спрацювання). NVDisplay.Container на TEH71/TEH107 належить до того самого класу,
-   кандидат із фінального звіту 27.11. Правило діє лише для цих шляхів, тож той самий файл з іншого місця
+   23.11 по igfxEM на MST89 (хибне спрацювання). NVDisplay.Container на TEH71/TEH107 належить до того самого класу
+   (кандидат із фінального звіту 27.11, користувач підтвердив 01.12). Правило діє лише для цих шляхів, тож той самий файл з іншого місця
    лишається sensitive-target (`S`).
 2. **Сирі рядки Sysmon CreateRemoteThread** (лінза `multistage_temp_shared_chain`), яких немає в таблиці LK, тепер
    проходять те саме узагальнене правило `generic_inj`, що й рядки лінзи. Раніше вони отримували `X` («raw payload
