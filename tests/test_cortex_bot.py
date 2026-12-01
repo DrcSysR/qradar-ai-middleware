@@ -176,3 +176,44 @@ def test_click_replies_go_into_thread(monkeypatch):
     assert r == {} and posted[0][:2] == ("spaces/AAA", "spaces/AAA/threads/T1") and posted[0][3]
     monkeypatch.setattr(cb, "chat_post", lambda *a, **k: False)          # API failure -> sync fallback, nothing lost
     assert "cardsV2" in asyncio.run(cb.handle_event(cfg(), ev, "u@x.y"))
+
+
+def test_deleted_card_groups_returned_and_gone(monkeypatch):
+    rows = [("teh102", "172.17.100.232,192.168.56.1,10.0.0.5", 20, "2026-11-29 08:00:27", "2026-12-01 07:55:00", "same_id:abc"),
+            ("ME159", "192.168.16.70", 16, "2026-11-20 08:00:08", "2026-11-30 15:07:00", "new_id:def"),
+            ("old01", "", 40, "2026-11-25 08:00:00", None, None)]
+    monkeypatch.setattr(cb, "db_safe", lambda sql, args=(): rows)
+    cards, title = cb.deleted_card(cfg())
+    assert "видалено 3" in title and "повернулись 2" in title
+    sec = cards[0]["card"]["sections"]
+    heads = [x.get("header", "") for x in sec]
+    assert any(h.startswith("↩️ Повернулись") and h.endswith("— 2") for h in heads)
+    assert any(h.startswith("🗑 Видалено і не повернулись") and h.endswith("— 1") for h in heads)
+    flat = json.dumps(cards, ensure_ascii=False)
+    assert "same_id" not in flat and "new_id" not in flat          # internal ids must not leak into the text
+    assert "старий запис відновлено" in flat and "новий запис (переустановка)" in flat
+    assert "29.11 08:00 UTC" in flat and "172.17.100.232, 192.168.56.1 +1" in flat
+
+
+def test_deleted_card_empty(monkeypatch):
+    monkeypatch.setattr(cb, "db_safe", lambda sql, args=(): [])
+    cards, title = cb.deleted_card(cfg())
+    assert cards and "не видалялось" in json.dumps(cards, ensure_ascii=False)
+
+
+def test_deleted_is_card_action_not_text_report():
+    assert "r_deleted" in cb.ACTION_FNS and "r_deleted" not in cb.REPORTS
+
+
+def test_report_last_strips_service_lines_and_flags_age(tmp_path, monkeypatch):
+    f = tmp_path / "last.txt"
+    f.write_text("# надіслано 2026-11-19 09:44:43, частин: 2\n\nперший рядок\n\n----- наступне повідомлення -----\n\n" + "x" * 900 + "\n",
+                 encoding="utf-8")
+    old = os.path.getmtime(f) - 13 * 86400
+    os.utime(f, (old, old))
+    monkeypatch.setattr(cb, "LAST_REPORT", str(f))
+    out = cb.report_last(cfg())
+    assert out.startswith("*Останній звіт 09:30 — від ")
+    assert "13 дн" in out and "більше не формується" in out
+    assert "# надіслано" not in out and "наступне повідомлення" not in out
+    assert max(len(l) for l in out.split("\n")) <= 600

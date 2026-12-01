@@ -302,6 +302,50 @@ def report_deleted(cfg: dict, days: int = 14) -> str:
     return "\n".join(lines)
 
 
+def utc_ua(ts) -> str:
+    """'2026-11-29 08:00:27' (UTC from sqlite) -> '29.11 08:00 UTC'."""
+    raw = str(ts or "")
+    try:
+        return datetime.datetime.strptime(raw[:16], "%Y-%m-%d %H:%M").strftime("%d.%m %H:%M") + " UTC"
+    except ValueError:
+        return raw[:16] or "—"
+
+
+def short_ip(ip, n: int = 2) -> str:
+    parts = [x for x in str(ip or "").split(",") if x]
+    return ", ".join(parts[:n]) + (f" +{len(parts) - n}" if len(parts) > n else "") if parts else "—"
+
+
+def deleted_card(cfg: dict, days: int = 14) -> tuple:
+    """Card version of the deleted-endpoints report: counts in the header, returned hosts first, then the list."""
+    rows = db_safe("SELECT endpoint_name, ip, silent_days, deleted_ts, returned_ts, returned_as FROM cortex_endpoint_deleted "
+                   "WHERE deleted_ts >= datetime('now', ?) ORDER BY deleted_ts DESC", (f"-{days} days",))
+    back = [r for r in rows if r[4]]
+    title = f"Cortex: видалено {len(rows)} ендпоінтів за {days} дн, повернулись {len(back)}"
+    if not rows:
+        return card("deleted", "Cortex XDR · видалені ендпоінти", f"за {days} дн", [
+            {"widgets": [{"textParagraph": {"text": "За цей період ендпоінтів не видалялось."}}]}]), title
+    secs = []
+    if back:
+        w = []
+        for r in back[:15]:
+            how = ("старий запис відновлено" if str(r[5] or "").startswith("same_id")
+                   else "новий запис (переустановка)" if r[5] else "")
+            w.append(kv(f"{q(r[0])} · {short_ip(r[1])}",
+                        f"видалено {utc_ua(r[3])} → знову на зв'язку {utc_ua(r[4])}" + (f" · {how}" if how else ""), "PERSON"))
+        if len(back) > 15:
+            w.append({"textParagraph": {"text": f"<i>… і ще {len(back) - 15}</i>"}})
+        secs.append({"header": f"↩️ Повернулись після видалення — {len(back)}", "widgets": w})
+    gone = [r for r in rows if not r[4]]
+    w = [kv(f"{q(r[0])} · {short_ip(r[1])}", f"мовчав {int(r[2] or 0)} дн · видалено {utc_ua(r[3])}", "CLOCK") for r in gone[:40]]
+    if len(gone) > 40:
+        w.append({"textParagraph": {"text": f"<i>… і ще {len(gone) - 40}</i>"}})
+    if w:
+        secs.append({"header": f"🗑 Видалено і не повернулись — {len(gone)}", "widgets": w})
+    secs.append({"widgets": [{"textParagraph": {"text": "<i>Критерій: мовчали 15+ днів. Щоденний прогін о 10:00 за Києвом.</i>"}}]})
+    return card("deleted", "Cortex XDR · видалені ендпоінти", f"за {days} дн: видалено {len(rows)} · повернулись {len(back)}", secs), title
+
+
 def qradar_open(cfg: dict):
     base = str(cfg.get("qradar_url") or "").rstrip("/")
     token = cfg.get("qradar_token")
@@ -348,14 +392,25 @@ def report_qr_triage(cfg: dict) -> str:
 def report_last(cfg: dict) -> str:
     try:
         with open(LAST_REPORT, encoding="utf-8") as fh:
-            return fh.read()[:60000]
+            raw = fh.read()[:60000]
+        mtime = os.path.getmtime(LAST_REPORT)
     except OSError:
         return "Останній звіт ще не збережено."
+    age_days = int((time.time() - mtime) / 86400)
+    body = []
+    for ln in raw.split("\n"):
+        if ln.startswith("# надіслано") or ln.strip().startswith("----- наступне повідомлення"):
+            continue
+        body.append(ln if len(ln) <= 600 else ln[:597] + "…")
+    text = re.sub(r"\n{3,}", "\n\n", "\n".join(body)).strip()
+    stamp = datetime.datetime.fromtimestamp(mtime).strftime("%d.%m.%Y %H:%M")
+    warn = (f"\n⚠️ _Звіту вже {age_days} дн: автоматичний звіт 09:30 більше не формується, показано останній збережений._"
+            if age_days >= 2 else "")
+    return f"*Останній звіт 09:30 — від {stamp}*{warn}\n\n{text}"
 
 
 REPORTS = {
     "r_closed": ("закрито автотріажем (Cortex)", report_closed),
-    "r_deleted": ("видалені ендпоінти Cortex", report_deleted),
     "r_qr_triage": ("що розібрала модель (QRadar)", report_qr_triage),
     "r_last": ("останній звіт 09:30", report_last),
 }
@@ -1164,6 +1219,8 @@ async def run_action(cfg: dict, fn: str, params: dict, space: str, thread: str, 
         elif fn in ("r_qr_open", "r_qr_all"):
             res = await asyncio.to_thread(offense_list_card, cfg, max(0, int(params.get("offset", "0") or 0)), email,
                                           "mine" if fn == "r_qr_open" else "all")
+        elif fn == "r_deleted":
+            res = await asyncio.to_thread(deleted_card, cfg)
         elif fn == "s_pan":
             res = await asyncio.to_thread(pan_status_card, cfg)
         elif fn == "d_case":
@@ -1196,7 +1253,7 @@ async def run_action(cfg: dict, fn: str, params: dict, space: str, thread: str, 
 
 ACTION_FNS = {"r_review": "мої кейси Cortex", "r_review_all": "усі нові кейси Cortex", "r_qr_open": "мої офенси QRadar", "r_qr_all": "усі відкриті офенси QRadar", "d_case": "деталі кейсу", "d_off": "деталі офенса",
               "i_case": "дорозслідування кейсу", "i_off": "дорозслідування офенса", "x_case": "закриття кейсу", "x_off": "закриття офенса",
-              "s_pan": "стан хмари Palo Alto"}
+              "s_pan": "стан хмари Palo Alto", "r_deleted": "видалені ендпоінти Cortex"}
 
 
 def dialog_status(msg: str) -> dict:
