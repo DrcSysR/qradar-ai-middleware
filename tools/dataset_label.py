@@ -1634,12 +1634,18 @@ SENS=('lsass.exe','winlogon.exe','csrss.exe','services.exe','smss.exe','wininit.
 SHELL=('cmd.exe','powershell.exe','rundll#.exe','regsvr#.exe','wscript.exe','mshta.exe','cscript.exe')
 HOSTS=('rundll#.exe','regsvr#.exe','msiexec.exe','dllhost.exe','runonce.exe','winrshost.exe','python.exe','py.exe','node.exe','java.exe','testhost.exe')
 WRIT=('appdata','\\temp\\','desktop','downloads','programdata','d:\\','c:\\install','k:\\')
+# GPU-утиліти драйверів, що створюють потік у csrss (вердикт користувача 23.11 по igfxEM на MST89; NVDisplay.Container
+# на TEH71/TEH107 — той самий клас, кандидат з фінального звіту 27.11). Лише зі шляху драйвера/системи.
+GPU_HELPERS=('igfxem.exe','nvdisplay.container.exe')
+GPU_PATHS=('c:\\windows\\system#\\igfxem.exe','c:\\windows\\system#\\driverstore\\filerepository\\','c:\\program files\\nvidia corporation\\')
 def generic_inj(key):
     """Узагальнене правило ПІСЛЯ промаху по LK (рев'ю нових пар 2026-11-21, порадник); причина починається з 'generic:'."""
     inj,ip,tp=key[0],key[1],key[2]
     unk='unknown process' in tp
     tl=tp.rsplit('\\',1)[-1]
     root=lambda x: x.rsplit('\\',1)[0] if '\\' in x else ''
+    if inj in GPU_HELPERS and tl=='csrss.exe' and ip.startswith(GPU_PATHS):
+        return ('B','GPU driver helper %s -> csrss.exe from driver path (user verdict 2026-11-23: igfxEM->csrss false positive; NVDisplay.Container same class)'%inj)
     if not unk and tl in SENS: return ('S','generic: %s -> %s (sensitive system target)'%(inj,tl))
     if not unk and tl in SHELL: return ('U','generic: %s -> shell/LOLBin target %s'%(inj,tl))
     if inj=='?' and not unk: return ('U','generic: unknown injector -> %s'%tl)
@@ -1748,12 +1754,12 @@ def row_label(e,lens):
                 if key in LK: return tuple(LK[key])
                 for kk,v in LK.items():
                     if kk[:3]==key[:3] or (kk[0]==key[0] and kk[1]==key[1] and kk[3]==key[3]): return tuple(v)
-                spl=sp.lower(); tl=tp_.rsplit('\\',1)[-1].lower()
+                tl=tp_.rsplit('\\',1)[-1].lower()
                 if sp.rsplit('\\',1)[-1].lower()=='dwm.exe' and tl=='csrss.exe': return ('U','raw Sysmon: dwm.exe -> csrss.exe, routine Desktop Window Manager OS behaviour (advisor 2026-11-21)')
-                if tl in('lsass.exe','winlogon.exe','csrss.exe','services.exe','smss.exe','wininit.exe'): return ('S','raw Sysmon: %s -> %s (sensitive system target), injector not in reviewed table'%(sp.rsplit('\\',1)[-1],tl))
-                if tl in('cmd.exe','powershell.exe','wscript.exe','mshta.exe') : return ('U','raw Sysmon: %s -> %s, injector not in reviewed table'%(sp.rsplit('\\',1)[-1],tl))
-                own=tp_.lower()==sp.lower() or 'unknown process' in tp_.lower()
-                if own and spl.startswith(('c:\\windows\\system32','c:\\windows\\syswow64','c:\\program files')): return ('B','raw Sysmon: injector from system/install path (%s), target unresolved or own'%sp.rsplit('\\',1)[-1])
+                # 2026-12-01: замість X («raw payload not parsed») — те саме узагальнене правило, що й для рядків лінзи
+                # (сирі CreateRemoteThread із лінзи multistage_temp_shared_chain, напр. opera.exe з AppData -> unknown)
+                l,r=generic_inj(key)
+                return (l,'raw Sysmon: '+r)
         return ('X','non-CRE evidence row (raw payload not parsed)')
     return ('X','row shape not covered: '+','.join(sorted(k))[:60])
 def kind(e):
@@ -1801,6 +1807,11 @@ def main(db, out):
             ev = [{"logsourcetype": "Custom Rule Engine", "eventname": "Excessive Firewall Denies", "rawpayload": ""}]
         if str(ref) in MANUAL:
             res.append([u, MANUAL[str(ref)][0], MANUAL[str(ref)][1]])
+            continue
+        if not ev:
+            # 2026-12-01: у збереженому промпті немає жодного рядка доказів (Compromised Host, Shared Folder тощо) —
+            # раніше випадок лишався без мітки й ішов на ручний розбір із тим самим підсумком.
+            res.append([u, "tier2|doubtful", "rows {}; no evidence rows in saved prompt (model saw only the rule/offense header)"])
             continue
         r = label_case({"ev": ev, "lens": lens})
         if r is None:
