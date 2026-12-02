@@ -1636,6 +1636,16 @@ HOSTS=('rundll#.exe','regsvr#.exe','msiexec.exe','dllhost.exe','runonce.exe','wi
 WRIT=('appdata','\\temp\\','desktop','downloads','programdata','d:\\','c:\\install','k:\\')
 # GPU-утиліти драйверів, що створюють потік у csrss (вердикт користувача 23.11 по igfxEM на MST89; NVDisplay.Container
 # на TEH71/TEH107 — той самий клас, кандидат з фінального звіту 27.11). Лише зі шляху драйвера/системи.
+# 2026-12-02: форми, які порадник у нічному проході 02.12 повторювано знижував з suspicious до doubtful.
+# Це не benign: напрям сумнівний, але сигнатура не тягне на гіпотезу атаки.
+CF_NET=ipaddress.ip_network('3.174.230.0/24')           # CloudFront з хибною категорією proxy-avoidance
+ICLOUD_NET=ipaddress.ip_network('172.224.0.0/16')       # iCloud Private Relay (app icloud-base)
+HR_SHARED=('13.36.42.247','15.224.160.82','51.44.66.222','43.174.242.71','47.85.81.127')  # high-risk IP з ~20 хостів
+HR_SHARED_NET=ipaddress.ip_network('188.114.96.0/23')   # Cloudflare 188.114.96/97.x, та сама картина
+HR_MAX_BEACONS=9
+def in_net(ip,net):
+    try: return ipaddress.ip_address(str(ip)) in net
+    except ValueError: return False
 GPU_HELPERS=('igfxem.exe','nvdisplay.container.exe')
 GPU_PATHS=('c:\\windows\\system#\\igfxem.exe','c:\\windows\\system#\\driverstore\\filerepository\\','c:\\program files\\nvidia corporation\\')
 def generic_inj(key):
@@ -1675,6 +1685,10 @@ def row_label(e,lens):
     if 'beacon_count' in k:
         app=str(d.get('app','')); cat=str(d.get('category','')).lower()
         if cat=='parked': return ('U','parked-domain category on CDN IPs; seen across 7 different hosts, 1-19 beacons each (advisor 2026-11-21)')
+        tip=str(d.get('target_ip',''))
+        if 'proxy-avoidance' in cat and in_net(tip,CF_NET): return ('U','CloudFront 3.174.230.x, wrong destination category (advisor 2026-12-02, multi-source)')
+        if cat=='high-risk' and f(d.get('beacon_count'))<=HR_MAX_BEACONS and (tip in HR_SHARED or in_net(tip,HR_SHARED_NET)):
+            return ('U','high-risk category, %d beacons to shared IP %s seen from ~20 hosts (advisor 2026-12-02)'%(f(d.get('beacon_count')),tip))
         if any(b in cat for b in BAD_CAT): return ('S','beacon category '+cat)
         if app in('incomplete','insufficient-data','unknown-tcp','unknown-udp','unknown-p2p','not-applicable') or cat in('insufficient-content',):
             return ('U','beacon to unclassified app (%s)'%app) if lens.startswith('UC-ME Network C2') else ('N','unclassified-app beacon row in a composite case (context only)')
@@ -1682,6 +1696,7 @@ def row_label(e,lens):
         return ('B','beacon of recognized app/category (%s/%s); destination not in signature'%(app,cat))
     if 'conns' in k:  # outbound summary rows
         app=str(d.get('app','')); cat=str(d.get('category','')).lower()
+        if app=='icloud-base' and in_net(d.get('dest',d.get('destination','')),ICLOUD_NET): return ('U','icloud-base to 172.224.x (likely iCloud Private Relay; advisor 2026-12-02)')
         if any(b in cat for b in BAD_CAT): return ('S','outbound category '+cat)
         if app in('incomplete','insufficient-data','unknown-tcp','unknown-udp','unknown-p2p'): return ('U','outbound unclassified app')
         return ('B','outbound recognized app/category')
@@ -1773,8 +1788,13 @@ def label_case(c):
     rows=c['ev']
     if not rows: return None
     worst=('N','');cnt=collections.Counter();why={}
+    only_sal60=c.get('hosts')==['WindowsAuthServer @ sal60.modern.org']
     for e in rows:
-        l,r=row_label(e,c['lens']); cnt[l]+=1
+        l,r=row_label(e,c['lens'])
+        if only_sal60 and l=='S' and r=='wscript->unknown':
+            # 2026-12-02: на sal60 (агент Claude, вердикт 23.11 по wscript->cmd) wscript->unknown = doubtful (порадник 26.11, 02.12)
+            l,r='U','wscript->unknown on sal60 only (Claude agent host; advisor 2026-11-26/2026-12-02 precedent)'
+        cnt[l]+=1
         if l!='X' and (RANK[l]>RANK[worst[0]] or (l==worst[0] and l in('S','U','M') and not worst[1])): worst=(l,r)
     if cnt.get('X') and worst[0]!='S': return None
     need=next((v for k,v in NEED.items() if c['lens'].startswith(k)),None)
@@ -1801,7 +1821,7 @@ def events_of(prompt):
 def main(db, out):
     c = sqlite3.connect(db)
     res = []
-    for u, lens, pz, ref in c.execute("select ukey,lens,example_prompt_z,example_ref from ai_unique where source='qradar' and claude_label is null"):
+    for u, lens, pz, ref, hj in c.execute("select ukey,lens,example_prompt_z,example_ref,hosts_json from ai_unique where source='qradar' and claude_label is null"):
         ev = events_of(zlib.decompress(pz).decode())
         if ev is None and lens.startswith("Excessive Firewall Denies"):
             ev = [{"logsourcetype": "Custom Rule Engine", "eventname": "Excessive Firewall Denies", "rawpayload": ""}]
@@ -1813,7 +1833,11 @@ def main(db, out):
             # раніше випадок лишався без мітки й ішов на ручний розбір із тим самим підсумком.
             res.append([u, "tier2|doubtful", "rows {}; no evidence rows in saved prompt (model saw only the rule/offense header)"])
             continue
-        r = label_case({"ev": ev, "lens": lens})
+        try:
+            hosts = json.loads(hj) if hj else []
+        except ValueError:
+            hosts = []
+        r = label_case({"ev": ev, "lens": lens, "hosts": hosts})
         if r is None:
             continue
         (w, reason), cnt = r

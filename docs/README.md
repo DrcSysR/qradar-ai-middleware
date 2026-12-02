@@ -14,6 +14,7 @@ AI-тріаж офенсів QRadar: сервіс читає офенс, під�
 
 | Дата | Запис |
 |---|---|
+| 2026-12-02 | [розмітка датасету: CloudFront, high-risk спільні IP, iCloud Relay, wscript→unknown на sal60 → doubtful](changes/2026-12-02-dataset-label-advisor-forms.md) |
 | 2026-12-01 | [розмітка датасету: правила GPU→csrss, сирі CreateRemoteThread, випадки без доказів](changes/2026-12-01-dataset-label-rules.md) |
 | 2026-11-30 | [бот qrcr: стан хмари Palo Alto (Нідерланди + загальний, кнопка «Оновити»)](changes/2026-11-30-cortex-bot-pan-cloud-status.md) |
 | 2026-11-27 | [бот qrcr: конкретика (процес/шлях/ціль) у деталях офенса](changes/2026-11-27-cortex-bot-offense-evidence.md) |
