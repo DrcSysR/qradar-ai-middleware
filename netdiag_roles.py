@@ -43,6 +43,18 @@ SETTING_DEFAULTS = {
     "corp_external_nets": ["188.163.216.96/28", "212.1.102.28/30", "212.1.102.136/29", "82.207.23.25/32",
                            "185.59.227.216/29"],
 }
+# Затримки дій користувача (R11), секунди; None = дія вимкнена для користувачів, 0 = без затримки.
+COOLDOWN_ACTIONS = {
+    "check": "Перевірити моє підключення",
+    "quality": "Якість зʼєднання",
+    "speedtest": "Повний спідтест",
+    "inet": "Інтернет на годину",
+    "unblock": "Розблокувати домашню IP",
+    "notify": "Повідомити IT",
+    "link": "Запит посилання",
+}
+SETTING_DEFAULTS["user_cooldowns"] = {"check": 60, "quality": 60, "speedtest": 600, "inet": 3600, "unblock": 600,
+                                      "notify": 300, "link": 30}
 NET_LISTS = ("corp_internal_nets", "vpn_pools", "user_denied_nets", "corp_external_nets")
 NET_LIST_TITLES = {
     "corp_internal_nets": "Внутрішні мережі (самообслуговування дозволене)",
@@ -103,6 +115,37 @@ def parse_nets(text: str) -> tuple[list[str] | None, str]:
     if len(out) > MAX_NETS:
         return None, f"Не більше {MAX_NETS} мереж у списку."
     return out, ""
+
+
+DUR_RE = re.compile(r"^\s*(\d{1,6})\s*(с|сек|s|sec|хв|м|min|m|год|г|h|hr)?\s*$", re.I)
+DUR_MULT = {"с": 1, "сек": 1, "s": 1, "sec": 1, "хв": 60, "м": 60, "min": 60, "m": 60, "год": 3600, "г": 3600,
+            "h": 3600, "hr": 3600}
+
+
+def parse_duration(text: str) -> tuple[bool, int | None, str]:
+    """«30 с» / «1 хв» / «2 год» / «0» / «» -> (ok, секунди або None=вимкнено, помилка). Без одиниці — секунди."""
+    t = (text or "").strip()
+    if not t:
+        return True, None, ""
+    m = DUR_RE.match(t)
+    if not m:
+        return False, None, f"Не розумію «{t[:20]}»: число і одиниця с / хв / год, напр. «10 хв»."
+    v = int(m.group(1)) * DUR_MULT.get((m.group(2) or "с").lower(), 1)
+    if v > 7 * 86400:
+        return False, None, "Не більше 7 діб."
+    return True, v, ""
+
+
+def human_duration(v) -> str:
+    if v is None:
+        return "вимкнено"
+    if v == 0:
+        return "без затримки"
+    if v % 3600 == 0:
+        return f"{v // 3600} год"
+    if v % 60 == 0:
+        return f"{v // 60} хв"
+    return f"{v} с"
 
 
 def set_setting(cfg: dict, key: str, value, user: str) -> None:

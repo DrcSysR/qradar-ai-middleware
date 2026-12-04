@@ -71,7 +71,6 @@ def test_classify_fails_closed(cfg, monkeypatch):
 def test_token_single_use_and_gap(cfg):
     tok, wait = ss.mint(cfg, USER, "ident", "spaces/A", "spaces/A/threads/T")
     assert tok and wait == 0 and ss.TOKEN_RE.match(tok)
-    assert ss.mint(cfg, USER, "ident", "", "")[0] is None           # 30 s gap
     assert ss.peek(cfg, tok) and ss.peek(cfg, tok)                   # GET does not consume
     assert ss.redeem(cfg, tok, "172.17.104.10")["email"] == USER
     assert ss.redeem(cfg, tok, "172.17.104.10") is None              # single use
@@ -133,11 +132,11 @@ def test_user_cannot_mint_when_flag_off(cfg):
 
 def test_mint_only_in_dm(cfg):
     ev = {"type": "CARD_CLICKED", "space": {"name": "spaces/A", "type": "ROOM"},
-          "message": {"thread": {"name": "spaces/A/threads/T"}}, "common": {"invokedFunction": "ss_ident"}}
-    r = run(nb.ss_ident_click(cfg, ev, USER))
+          "message": {"thread": {"name": "spaces/A/threads/T"}}, "common": {"invokedFunction": "ss_check"}}
+    r = run(nb.ss_click(cfg, ev, "ss_check", USER, admin=False))
     assert "особистому чаті" in r["text"]
     ev["space"]["type"] = "DM"
-    r = run(nb.ss_ident_click(cfg, ev, USER))
+    r = run(nb.ss_click(cfg, ev, "ss_check", USER, admin=False))
     url = r["cardsV2"][0]["card"]["sections"][0]["widgets"][1]["buttonList"]["buttons"][0]["onClick"]["openLink"]["url"]
     assert url.startswith("https://netdiag.modern-expo.ua/i/")
 
@@ -175,3 +174,148 @@ def test_result_page_has_close_button(cfg):
     assert 'id="close"' in html and "window.close()" in html
     nonce = html.split('nonce="')[1].split('"')[0]
     assert f"'nonce-{nonce}'" in r.headers["content-security-policy"]
+
+
+# ---------------------------------------------------------------- E3a
+def dm_click(fn, params=None, form=None):
+    ev = {"type": "CARD_CLICKED", "space": {"name": "spaces/A", "type": "DM"},
+          "message": {"name": "spaces/A/messages/M1", "thread": {"name": "spaces/A/threads/T"}},
+          "common": {"invokedFunction": fn, "parameters": params or {}}}
+    if form:
+        ev["isDialogEvent"] = True
+        ev["common"]["formInputs"] = {k: {"stringInputs": {"value": [v]}} for k, v in form.items()}
+    return ev
+
+
+def test_cooldown_link_persists_and_admin_exempt(cfg):
+    assert run(nb.ss_click(cfg, dm_click("ss_check"), "ss_check", USER, admin=False))["cardsV2"]
+    r = run(nb.ss_click(cfg, dm_click("ss_check"), "ss_check", USER, admin=False))
+    assert "повторити о" in r["text"]
+    for _ in range(3):
+        assert run(nb.ss_click(cfg, dm_click("ss_check"), "ss_check", ADMIN, admin=True))["cardsV2"]
+
+
+def test_cooldown_disabled_zero_error(cfg, monkeypatch):
+    roles.set_setting(cfg, "user_cooldowns", {"link": None, "check": 0}, ADMIN)
+    assert ss.cooldown_take(cfg, USER, "link")[0] == ss.DISABLED
+    assert ss.cooldown_take(cfg, USER, "check")[0] == ss.OK and ss.cooldown_take(cfg, USER, "check")[0] == ss.OK
+    assert ss.cooldown_take(cfg, USER, "notify")[0] == ss.OK          # missing key -> default
+    monkeypatch.setattr(roles, "get_setting_strict", lambda c, k: (_ for _ in ()).throw(RuntimeError("locked")))
+    assert ss.cooldown_take(cfg, USER, "notify")[0] == ss.ERROR
+
+
+def test_cooldown_extra_key_shared_between_users(cfg):
+    assert ss.cooldown_take(cfg, USER, "inet", ("ip:172.17.104.10",))[0] == ss.OK
+    assert ss.cooldown_take(cfg, "other@modern-expo.com", "inet", ("ip:172.17.104.10",))[0] == ss.WAIT
+
+
+def test_parse_duration():
+    assert roles.parse_duration("10 хв") == (True, 600, "")
+    assert roles.parse_duration("1 год") == (True, 3600, "")
+    assert roles.parse_duration("30") == (True, 30, "")
+    assert roles.parse_duration("0") == (True, 0, "")
+    assert roles.parse_duration("") == (True, None, "")
+    assert roles.parse_duration("abc")[0] is False
+
+
+def test_check_flow_simplified_no_internals(cfg, monkeypatch):
+    patched = []
+    monkeypatch.setattr(nb, "chat_patch", lambda c, m, b: patched.append(b) or True)
+    res = {"medium": "wired", "ip": "172.17.104.10", "mac": "aa:bb:cc:dd:ee:ff",
+           "wired": {"found": True, "edge": {"ip": "172.17.6.117", "name": "SW-ADM-3", "ifname": "Gi1/0/17",
+                                              "oper": "up", "speed": 100, "in_err": 0, "out_err": 0}}}
+    monkeypatch.setattr(nb.netdiag, "diagnose_fast", lambda c, q: res)
+    tok, _ = ss.mint(cfg, USER, "check", "spaces/A", "spaces/A/threads/T", "spaces/A/messages/M1")
+    r = run(nb.ss_post(tok, Req(NGINX2, "172.17.104.10")))
+    assert r.status_code == 200
+    run(asyncio.sleep(0.1))
+    final = str(patched[-1])
+    assert "кабелем" in final and "172.17.104.10" in final
+    for leak in ("172.17.6.117", "SW-ADM-3", "Gi1/0/17", "aa:bb:cc"):
+        assert leak not in final
+    assert ss.last_result(cfg, USER)["result"] == "cable"
+
+
+def test_check_vpn_no_diag(cfg, monkeypatch):
+    patched = []
+    monkeypatch.setattr(nb, "chat_patch", lambda c, m, b: patched.append(b) or True)
+    monkeypatch.setattr(nb.netdiag, "diagnose_fast", _boom)
+    tok, _ = ss.mint(cfg, USER, "check", "spaces/A", "", "spaces/A/messages/M1")
+    run(nb.ss_post(tok, Req(NGINX2, "172.20.27.9")))
+    run(asyncio.sleep(0.1))
+    assert "VPN" in str(patched[-1])
+
+
+def _boom(*a, **k):
+    raise AssertionError("must not run")
+
+
+def test_user_fns_ignore_forged_target(cfg, monkeypatch):
+    monkeypatch.setattr(nb.netdiag, "diagnose_fast", _boom)
+    for fn in ("ss_check", "dlg_notify"):
+        run(nb.user_event(cfg, dm_click(fn, {"ip": "172.17.61.1", "mac": "aa:bb:cc:dd:ee:ff"}), USER))
+
+
+def test_notify_sanitized_and_cooldown(cfg, monkeypatch):
+    sent = []
+
+    class C:
+        def __init__(self, *a, **k): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): return False
+        async def post(self, url, json): sent.append(json); return type("R", (), {"status_code": 200})()
+    monkeypatch.setattr(nb.httpx, "AsyncClient", C)
+    cfg["netdiag_it_notify_webhook"] = ""
+    r = run(nb.notify_submit(cfg, dm_click("submit_notify", form={"text": "не працює"}), USER, False))
+    assert "не налаштовано" in str(r)
+    cfg["netdiag_it_notify_webhook"] = "https://chat.googleapis.com/v1/spaces/X/messages?key=k&token=t"
+    r = run(nb.notify_submit(cfg, dm_click("submit_notify", form={"text": "help <users/all> <http://x|y>"}), USER, False))
+    assert "надіслано" in str(r)
+    assert "<users/all>" not in sent[0]["text"] and "‹users/all›" in sent[0]["text"] and USER in sent[0]["text"]
+    r = run(nb.notify_submit(cfg, dm_click("submit_notify", form={"text": "ще раз"}), USER, False))
+    assert "повторити о" in str(r) and len(sent) == 1
+
+
+def test_notify_full_diag_reply_in_thread(cfg, monkeypatch):
+    sent = []
+
+    class C:
+        def __init__(self, *a, **k): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): return False
+        async def post(self, url, json): sent.append((url, json)); return type("R", (), {"status_code": 200})()
+    monkeypatch.setattr(nb.httpx, "AsyncClient", C)
+    monkeypatch.setattr(nb.netdiag, "diagnose_fast", lambda c, q: {"ip": q})
+    monkeypatch.setattr(nb.netdiag, "render_fast", lambda r: f"DIAG {r['ip']} SSID x VLAN 104")
+    cfg["netdiag_it_notify_webhook"] = "https://chat.googleapis.com/v1/spaces/X/messages?key=k&token=t"
+    ss.remember(cfg, USER, "172.17.104.10", ss.INTERNAL)
+    r = run(nb.notify_submit(cfg, dm_click("submit_notify", form={"text": "не працює"}), USER, False))
+    assert "надіслано" in str(r) and len(sent) == 2
+    (u1, m1), (u2, m2) = sent
+    assert u1 == u2 and "threadKey=nd-" in u1 and "&messageReplyOption=REPLY_MESSAGE_FALLBACK_TO_NEW_THREAD" in u1
+    assert u1.startswith("https://chat.googleapis.com/v1/spaces/X/messages?key=k&token=t&")
+    assert "172.17.104.10" in m1["text"] and m2["text"] == "DIAG 172.17.104.10 SSID x VLAN 104"
+
+
+def test_notify_no_diag_for_external(cfg, monkeypatch):
+    sent = []
+
+    class C:
+        def __init__(self, *a, **k): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): return False
+        async def post(self, url, json): sent.append(json); return type("R", (), {"status_code": 200})()
+    monkeypatch.setattr(nb.httpx, "AsyncClient", C)
+    monkeypatch.setattr(nb.netdiag, "diagnose_fast", _boom)
+    cfg["netdiag_it_notify_webhook"] = "https://chat.googleapis.com/v1/spaces/X/messages?key=k&token=t"
+    ss.remember(cfg, USER, "8.8.8.8", ss.EXTERNAL)
+    run(nb.notify_submit(cfg, dm_click("submit_notify", form={"text": "не працює"}), USER, False))
+    assert len(sent) == 1
+
+
+def test_ident_expires(cfg, monkeypatch):
+    ss.remember(cfg, USER, "172.17.104.10", ss.INTERNAL)
+    assert ss.get_ident(cfg, USER)["ip"] == "172.17.104.10"
+    t0 = ss.time.time()
+    monkeypatch.setattr(ss.time, "time", lambda: t0 + ss.IDENT_TTL + 5)
+    assert ss.get_ident(cfg, USER) is None

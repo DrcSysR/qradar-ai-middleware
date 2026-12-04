@@ -160,4 +160,4 @@ def test_admin_any_text_in_dm_shows_settings_and_ident(cfg, monkeypatch):
     monkeypatch.setattr(nb, "verify_chat_token", lambda t, a: True)
     monkeypatch.setattr(nb, "pa_allowed", lambda c, e: True)
     body = asyncio.run(nb.chat(Req())).body.decode()
-    assert "set_show" in body and "ss_ident" in body
+    assert "set_show" in body and "ss_check" in body

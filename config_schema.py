@@ -334,6 +334,8 @@ SCHEMA = {
     "netdiag_selfservice_enabled":        (bool, False),
     # Базова адреса посилань самообслуговування (/i/<token>); зсередини DNS веде на nginx2 (R14).
     "netdiag_selfservice_base_url":       (str,  "https://netdiag.modern-expo.ua"),
+    # «Повідомити IT» (R13): вебхук простору Chat (пілот — група GitLab, потім AIS). Секрет — лише config.json / Bitwarden.
+    "netdiag_it_notify_webhook":          (str,  ""),
     # Розширена аналітика Wi-Fi (netdiag_ai.py, 2026-11-13): факти за годину по MAC → LLM через власну чергу
     # ai_jobs у netdiag.db. Провайдер vertex (типово; знеособлені факти) або openai = llm01 (тоді hold:chat).
     "netdiag_ai_minutes":                 (int,  60),
