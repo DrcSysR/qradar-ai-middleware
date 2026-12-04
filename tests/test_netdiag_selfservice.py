@@ -276,6 +276,43 @@ def test_notify_sanitized_and_cooldown(cfg, monkeypatch):
     assert "повторити о" in str(r) and len(sent) == 1
 
 
+def test_notify_full_diag_reply_in_thread(cfg, monkeypatch):
+    sent = []
+
+    class C:
+        def __init__(self, *a, **k): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): return False
+        async def post(self, url, json): sent.append((url, json)); return type("R", (), {"status_code": 200})()
+    monkeypatch.setattr(nb.httpx, "AsyncClient", C)
+    monkeypatch.setattr(nb.netdiag, "diagnose_fast", lambda c, q: {"ip": q})
+    monkeypatch.setattr(nb.netdiag, "render_fast", lambda r: f"DIAG {r['ip']} SSID x VLAN 104")
+    cfg["netdiag_it_notify_webhook"] = "https://chat.googleapis.com/v1/spaces/X/messages?key=k&token=t"
+    ss.remember(cfg, USER, "172.17.104.10", ss.INTERNAL)
+    r = run(nb.notify_submit(cfg, dm_click("submit_notify", form={"text": "не працює"}), USER, False))
+    assert "надіслано" in str(r) and len(sent) == 2
+    (u1, m1), (u2, m2) = sent
+    assert u1 == u2 and "threadKey=nd-" in u1 and "&messageReplyOption=REPLY_MESSAGE_FALLBACK_TO_NEW_THREAD" in u1
+    assert u1.startswith("https://chat.googleapis.com/v1/spaces/X/messages?key=k&token=t&")
+    assert "172.17.104.10" in m1["text"] and m2["text"] == "DIAG 172.17.104.10 SSID x VLAN 104"
+
+
+def test_notify_no_diag_for_external(cfg, monkeypatch):
+    sent = []
+
+    class C:
+        def __init__(self, *a, **k): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): return False
+        async def post(self, url, json): sent.append(json); return type("R", (), {"status_code": 200})()
+    monkeypatch.setattr(nb.httpx, "AsyncClient", C)
+    monkeypatch.setattr(nb.netdiag, "diagnose_fast", _boom)
+    cfg["netdiag_it_notify_webhook"] = "https://chat.googleapis.com/v1/spaces/X/messages?key=k&token=t"
+    ss.remember(cfg, USER, "8.8.8.8", ss.EXTERNAL)
+    run(nb.notify_submit(cfg, dm_click("submit_notify", form={"text": "не працює"}), USER, False))
+    assert len(sent) == 1
+
+
 def test_ident_expires(cfg, monkeypatch):
     ss.remember(cfg, USER, "172.17.104.10", ss.INTERNAL)
     assert ss.get_ident(cfg, USER)["ip"] == "172.17.104.10"

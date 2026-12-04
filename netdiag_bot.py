@@ -944,6 +944,27 @@ async def user_check(cfg: dict, t: dict, ip: str, kind: str) -> None:
     await asyncio.to_thread(deliver, cfg, t.get("space") or "", t.get("thread") or "", t.get("msg") or "", body)
 
 
+async def notify_diag(cfg: dict, url: str, email: str, ip: str) -> None:
+    """Full technical diagnostics of the identified device, posted as a reply in the IT thread."""
+    try:
+        async with _user_diag_sem:
+            res = await asyncio.wait_for(asyncio.to_thread(netdiag.diagnose_fast, cfg, ip), timeout=25)
+        txt = netdiag.render_fast(res)
+    except Exception as e:
+        log.error(f"ss-notify diag user={email} ip={ip} failed: {type(e).__name__}")
+        txt = f"⚠️ Діагностика `{ip}` не вдалася ({type(e).__name__})."
+    if len(txt) > 3800:
+        txt = txt[:3800] + "\n…"
+    try:
+        async with httpx.AsyncClient(timeout=10) as c:
+            r = await c.post(url, json={"text": txt})
+        ok = r.status_code < 300
+    except Exception as e:
+        log.error(f"ss-notify diag user={email} send failed: {type(e).__name__}")
+        ok = False
+    log.info(f"ss-notify diag user={email} ip={ip} ok={ok}")
+
+
 async def notify_submit(cfg: dict, event: dict, email: str, admin: bool) -> dict:
     text = ss.sanitize_user_text(ui.form_text(event, "text", 600))
     if len(text) < 3:
@@ -962,9 +983,13 @@ async def notify_submit(cfg: dict, event: dict, email: str, admin: bool) -> dict
         chk = f"{ss.VERDICTS[last['result']][0]}" + (f", {last['detail']}" if last.get("detail") else "") + \
               f" ({time.strftime('%H:%M', time.localtime(last['ts']))})"
     msg = f"📩 *Звернення в IT*\nВід: {email}\nПристрій: {dev}\nОстання перевірка: {chk}\nТекст: {text}"
+    if idn and idn["kind"] in (ss.INTERNAL, ss.VPN):
+        msg += "\n_Повна діагностика пристрою — відповіддю нижче._"
+    url = hook + ("&" if "?" in hook else "?") + "threadKey=nd-" + secrets.token_hex(8) + \
+        "&messageReplyOption=REPLY_MESSAGE_FALLBACK_TO_NEW_THREAD"
     try:
         async with httpx.AsyncClient(timeout=10) as c:
-            r = await c.post(hook, json={"text": msg})
+            r = await c.post(url, json={"text": msg})
         ok = r.status_code < 300
     except Exception as e:
         log.error(f"ss-notify user={email} send failed: {type(e).__name__}")   # без URL: він секрет
@@ -972,6 +997,8 @@ async def notify_submit(cfg: dict, event: dict, email: str, admin: bool) -> dict
     await asyncio.to_thread(ss.log_event, cfg, email, "notify", idn["ip"] if idn else "", idn["kind"] if idn else "-",
                             "sent" if ok else "send_failed", text[:200])
     log.info(f"ss-notify user={email} ok={ok}")
+    if ok and idn and idn["kind"] in (ss.INTERNAL, ss.VPN):
+        spawn(notify_diag(cfg, url, email, idn["ip"]))   # AIS = admins + support: full technical detail is fine (04.12)
     if not ok:
         return ui.dialog_error("Не вдалося надіслати звернення — спробуйте пізніше.")
     return {"actionResponse": {"type": "DIALOG", "dialogAction": {"actionStatus": {
