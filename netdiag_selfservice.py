@@ -20,7 +20,7 @@ import netdiag_roles as roles
 
 TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{32}$")
 TOKEN_TTL = 300
-MINT_GAP = 30            # не частіше ніж раз на 30 с на людину (повна таблиця затримок — E3)
+IDENT_TTL = 1800         # визначення пристрою «живе» 30 хв: DHCP може віддати IP іншому — далі просимо перевірити знову
 
 INTERNAL, VPN, DENIED, CORP_EXTERNAL, EXTERNAL, INVALID = "internal", "vpn", "denied", "corp_external", "external", "invalid"
 KIND_TEXT = {
@@ -37,6 +37,7 @@ CREATE TABLE IF NOT EXISTS ss_tokens (token TEXT PRIMARY KEY, email TEXT NOT NUL
   space TEXT, thread TEXT, created INTEGER NOT NULL, exp INTEGER NOT NULL, used INTEGER, ip TEXT);
 CREATE INDEX IF NOT EXISTS ss_tokens_email ON ss_tokens(email, created);
 CREATE TABLE IF NOT EXISTS ss_ident (email TEXT PRIMARY KEY, ip TEXT NOT NULL, kind TEXT NOT NULL, ts INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS ss_cooldown (k TEXT PRIMARY KEY, ts INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS ss_log (ts INTEGER NOT NULL, email TEXT, action TEXT, ip TEXT, kind TEXT, result TEXT, detail TEXT);
 CREATE INDEX IF NOT EXISTS ss_log_ts ON ss_log(ts);
 """
@@ -97,10 +98,6 @@ def mint(cfg: dict, email: str, action: str, space: str, thread: str, msg: str =
     con = _db(cfg)
     try:
         with con:
-            row = con.execute("SELECT MAX(created) AS c FROM ss_tokens WHERE email = ?", (email,)).fetchone()
-            last = row["c"] if row and row["c"] else 0
-            if now - last < MINT_GAP:
-                return None, MINT_GAP - (now - last)
             con.execute("DELETE FROM ss_tokens WHERE exp < ?", (now - 86400,))
             tok = secrets.token_urlsafe(24)
             con.execute("INSERT INTO ss_tokens (token, email, action, space, thread, msg, created, exp) "
@@ -140,6 +137,141 @@ def redeem(cfg: dict, token: str, ip: str) -> dict | None:
         return dict(r)
     finally:
         con.close()
+
+
+def get_ident(cfg: dict, email: str) -> dict | None:
+    """Останнє визначення пристрою, якщо свіже (IDENT_TTL)."""
+    con = _db(cfg)
+    try:
+        r = con.execute("SELECT ip, kind, ts FROM ss_ident WHERE email = ?", (email,)).fetchone()
+    finally:
+        con.close()
+    if not r or time.time() - r["ts"] > IDENT_TTL:
+        return None
+    return dict(r)
+
+
+def last_result(cfg: dict, email: str, action: str = "check") -> dict | None:
+    """Останній результат дії (ss_log) за IDENT_TTL — для звернення в IT."""
+    con = _db(cfg)
+    try:
+        r = con.execute("SELECT ts, ip, kind, result, detail FROM ss_log WHERE email = ? AND action = ? AND ts >= ? "
+                        "ORDER BY ts DESC LIMIT 1", (email, action, int(time.time()) - IDENT_TTL)).fetchone()
+    finally:
+        con.close()
+    return dict(r) if r else None
+
+
+# ============================================================================ затримки дій (R11)
+OK, WAIT, DISABLED, ERROR = "ok", "wait", "disabled", "error"
+
+
+def cooldown_take(cfg: dict, email: str, action: str, extra: tuple = ()) -> tuple[str, int]:
+    """Перевірити і ЗАПИСАТИ затримку атомарно (до будь-якої роботи). extra — додаткові ключі (напр. IP).
+    -> (OK|WAIT|DISABLED|ERROR, unix-час, коли можна повторити). Помилка БД/налаштувань = ERROR (відмова)."""
+    now = int(time.time())
+    try:
+        cds = roles.get_setting_strict(cfg, "user_cooldowns") or {}
+        if action not in cds:
+            cds = {**roles.SETTING_DEFAULTS["user_cooldowns"], **cds}
+        gap = cds.get(action)
+        if gap is None:
+            return DISABLED, 0
+        gap = int(gap)
+        if gap <= 0:
+            return OK, now
+        keys = [f"{action}|u|{email}"] + [f"{action}|{x}" for x in extra]
+        con = _db(cfg)
+        try:
+            con.isolation_level = None
+            con.execute("BEGIN IMMEDIATE")
+            try:
+                last = 0
+                for k in keys:
+                    r = con.execute("SELECT ts FROM ss_cooldown WHERE k = ?", (k,)).fetchone()
+                    if r:
+                        last = max(last, int(r["ts"]))
+                if now - last < gap:
+                    con.execute("ROLLBACK")
+                    return WAIT, last + gap
+                for k in keys:
+                    con.execute("INSERT INTO ss_cooldown (k, ts) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET ts = excluded.ts",
+                                (k, now))
+                con.execute("DELETE FROM ss_cooldown WHERE ts < ?", (now - 8 * 86400,))
+                con.execute("COMMIT")
+            except Exception:
+                con.execute("ROLLBACK")
+                raise
+        finally:
+            con.close()
+        return OK, now
+    except Exception:
+        return ERROR, 0
+
+
+def cooldown_text(status: str, until: int) -> str:
+    if status == WAIT:
+        return f"⏳ Цю дію можна повторити о {time.strftime('%H:%M', time.localtime(until))}."
+    if status == DISABLED:
+        return "Ця дія зараз вимкнена адміністратором."
+    return "⚠️ Зараз не вдалося перевірити обмеження — спробуйте за хвилину."
+
+
+# ============================================================================ спрощений висновок для користувача
+# Фіксований набір результатів: користувач НЕ бачить свіч/порт/точку/NPS (лише адмін).
+VERDICTS = {
+    "ok": ("✅ Мережа в порядку", "З боку мережі проблем не видно. Якщо щось не працює — опишіть це кнопкою «Повідомити IT»."),
+    "wifi_weak": ("📶 Слабкий сигнал Wi-Fi", "Підійдіть ближче до точки доступу або перейдіть у приміщення з кращим покриттям."),
+    "wifi_unstable": ("🔁 Зʼєднання Wi-Fi нестабільне", "Пристрій перепідключається. Вимкніть і ввімкніть Wi-Fi; якщо повторюється — повідомте IT."),
+    "wifi_busy": ("🚦 Точка доступу перевантажена", "Зараз багато пристроїв на цій точці; швидкість може бути нижчою."),
+    "auth": ("🔐 Пристрій не пройшов авторизацію в мережі", "Повідомте IT — потрібна перевірка облікового запису або сертифіката пристрою."),
+    "cable": ("🔌 Проблема з кабелем або портом", "Перевірте, що кабель щільно вставлений; спробуйте інший кабель або розетку."),
+    "not_seen": ("❓ Пристрій зараз не видно в мережі", "Можливо, він щойно перепідключився. Спробуйте ще раз за хвилину."),
+    "vpn": ("🔒 Ви підключені через VPN", "Підключення до мережі компанії працює (сторінка відкрилась через VPN)."),
+}
+
+
+def simplify(res: dict) -> tuple[str, str]:
+    """Структура netdiag.diagnose_fast -> (код висновку, середовище). Без жодних технічних деталей."""
+    med = res.get("medium")
+    if med == "wifi":
+        w = res.get("wifi") or {}
+        h = res.get("history") or {}
+        if (w.get("pm_state") and w.get("pm_state") != "RUN") or w.get("status") in (8, 9):
+            return "auth", "Wi-Fi"
+        rssi = w.get("rssi")
+        if isinstance(rssi, int) and rssi <= -75:
+            return "wifi_weak", "Wi-Fi"
+        if h.get("reconnects", 0) >= 1 or h.get("absent", 0) >= 2 or h.get("roams", 0) >= 3:
+            return "wifi_unstable", "Wi-Fi"
+        if isinstance(w.get("util"), int) and w["util"] >= 60:
+            return "wifi_busy", "Wi-Fi"
+        if isinstance(rssi, int) and rssi <= -67:
+            return "wifi_weak", "Wi-Fi"
+        return "ok", "Wi-Fi"
+    if med == "wifi_gone":
+        return "wifi_unstable", "Wi-Fi"
+    if med == "wifi_unknown":
+        return "auth", "Wi-Fi"
+    if med == "wired":
+        tr = res.get("wired") or {}
+        e = tr.get("edge") or {}
+        if not tr.get("found") or not e:
+            return "not_seen", "кабель"
+        dx = e.get("dot1x") or {}
+        if dx.get("port") == "unauthorized" or dx.get("pae") in ("held", "connecting", "authenticating") or e.get("pvid") == 500:
+            return "auth", "кабель"
+        if e.get("oper") == "down" or (e.get("in_err") or 0) + (e.get("out_err") or 0) > 1000 or \
+                (isinstance(e.get("speed"), int) and 0 < e["speed"] < 1000):
+            return "cable", "кабель"
+        return "ok", "кабель"
+    return "not_seen", "—"
+
+
+def sanitize_user_text(t: str, limit: int = 500) -> str:
+    """Текст користувача для вебхука Chat: без розмітки згадок/посилань (<users/all>, <url|label>) і зайвого."""
+    t = " ".join((t or "").split())[:limit]
+    return t.replace("<", "‹").replace(">", "›")
 
 
 def remember(cfg: dict, email: str, ip: str, kind: str) -> None:

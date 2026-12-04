@@ -14,6 +14,8 @@ AI-тріаж офенсів QRadar: сервіс читає офенс, під�
 
 | Дата | Запис |
 |---|---|
+| 2026-12-04 | [netdiag самообслуговування E3a: «Перевірити моє підключення», «Повідомити IT», затримки дій](changes/2026-12-04-netdiag-selfservice-e3a.md) |
+| 2026-12-04 | [netdiag: навігація «на місці» (як у боті тривог), кнопка «Закрити»](changes/2026-12-04-netdiag-inplace-navigation.md) |
 | 2026-12-04 | [netdiag: одноразове посилання «визначити мій пристрій» (/i/<token>) і фільтр мереж — етап E2 самообслуговування](changes/2026-12-04-netdiag-selfservice-e2-ident.md) |
 | 2026-12-04 | [netdiag: ролі користувач/адмін, налаштування в БД, картка користувача — етап E1 самообслуговування](changes/2026-12-04-netdiag-selfservice-e1-roles.md) |
 | 2026-12-02 | [розмітка датасету: CloudFront, high-risk спільні IP, iCloud Relay, wscript→unknown на sal60 → doubtful](changes/2026-12-02-dataset-label-advisor-forms.md) |

@@ -668,9 +668,22 @@ async def ss_post(token: str, request: Request):
     if ok:
         await asyncio.to_thread(ss.remember, cfg, email, ip, kind)
     await asyncio.to_thread(ss.log_event, cfg, email, "ident", ip, kind, "ok" if ok else "refused")
-    log.info(f"ss-redeem user={email} ip={ip} kind={kind}")
+    log.info(f"ss-redeem user={email} ip={ip} kind={kind} action={t.get('action')}")
     e = netdiag._e
     nonce = secrets.token_urlsafe(12)
+    if ok and t.get("action") == "check":
+        why = await take(cfg, email, "check", role == roles.ADMIN)
+        if why:
+            body = {"text": why}
+        else:
+            spawn(user_check(cfg, t, ip, kind))    # відповідь сторінці одразу: nginx2 чекає 15 с, перевірка — до 25 с
+            body = {"text": f"🔎 Перевіряю підключення пристрою <b>{e(ip)}</b>… результат зʼявиться тут."}
+        if t.get("space") or t.get("msg"):
+            spawn(asyncio.to_thread(deliver, cfg, t.get("space") or "", t.get("thread") or "", t.get("msg") or "",
+                                    ui.screen(body)))
+        html = ss.page("Перевіряю", f"Ваш пристрій: <b>{e(ip)}</b> ({ss.KIND_TEXT[kind]}). Результат — у чаті з ботом, "
+                       "цю сторінку можна закрити.", nonce=nonce, close=True)
+        return _ss_html(html, 200, nonce=nonce)
     if ok:
         msg = f"✅ Пристрій визначено: <b>{e(ip)}</b> — {ss.KIND_TEXT[kind]}."
         html = ss.page("Готово", f"Ваш пристрій: <b>{e(ip)}</b> ({ss.KIND_TEXT[kind]}). Результат — у чаті з ботом, цю сторінку можна закрити.",
@@ -838,8 +851,10 @@ async def in_thread(cfg: dict, event: dict, resp: dict) -> dict:
 # ============================================================================ роль «користувач» (E1)
 # Default-deny: користувачу доступні ЛИШЕ кнопки з цього списку. Усе інше (діагностика будь-якої IP, Palo Alto,
 # аналітика, журнал, налаштування) — відмова ще до будь-якої роботи. Новий обробник для користувача = додати сюди.
-USER_FNS = frozenset({"show_home", "ss_ident"})
-SETTINGS_FNS = frozenset({"set_show", "dlg_admin_groups", "submit_admin_groups", "set_ss", "dlg_nets", "submit_nets"})
+USER_FNS = frozenset({"show_home", "ss_check", "ss_ident", "dlg_notify", "submit_notify"})
+SETTINGS_FNS = frozenset({"set_show", "dlg_admin_groups", "submit_admin_groups", "set_ss", "dlg_nets", "submit_nets",
+                          "dlg_cooldowns", "submit_cooldowns"})
+SS_FNS = frozenset({"ss_check", "ss_ident", "dlg_notify", "submit_notify"})
 USER_DENY = "Ця дія доступна лише адміністраторам мережі."
 
 
@@ -852,8 +867,8 @@ async def user_event(cfg: dict, event: dict, email: str, note: str = "") -> dict
             if event.get("isDialogEvent"):
                 return ui.dialog_error(USER_DENY)
             return ui.as_screen({"actionResponse": {"type": "NEW_MESSAGE"}, "text": "⛔ " + USER_DENY})
-        if fn == "ss_ident":
-            return ui.as_screen(await ss_ident_click(cfg, event, email))
+        if fn in SS_FNS:
+            return ui.as_screen(await ss_click(cfg, event, fn, email, admin=False))
         return ui.as_screen({"actionResponse": {"type": "UPDATE_MESSAGE"}, **ui.user_home(note)})
     log.info(f"user-home user={email} event={etype}")
     return ui.user_home(note)
@@ -863,24 +878,104 @@ def settings_body(cfg: dict) -> dict:
     return ui.settings_card(roles.admin_groups(cfg), roles.breakglass_group(cfg),
                             bool(cfg.get("netdiag_selfservice_enabled")),
                             bool(roles.get_setting(cfg, "selfservice_enabled")), roles.settings_log(cfg),
-                            {k: roles.get_setting(cfg, k) for k in roles.NET_LISTS}, roles.NET_LIST_TITLES)
+                            {k: roles.get_setting(cfg, k) for k in roles.NET_LISTS}, roles.NET_LIST_TITLES,
+                            cooldowns_text(cfg))
 
 
-async def ss_ident_click(cfg: dict, event: dict, email: str) -> dict:
-    """Кнопка «Визначити мій пристрій»: одноразове посилання в тред. Сама нічого не перевіряє — лише видає токен."""
+def cooldowns_text(cfg: dict) -> str:
+    cds = {**roles.SETTING_DEFAULTS["user_cooldowns"], **(roles.get_setting(cfg, "user_cooldowns") or {})}
+    return "<br>".join(f"{t}: <b>{roles.human_duration(cds.get(k))}</b>" for k, t in roles.COOLDOWN_ACTIONS.items())
+
+
+async def take(cfg: dict, email: str, action: str, admin: bool, extra: tuple = ()) -> str:
+    """Затримка дії: "" = можна, інакше текст відмови (і запис у журнал). Адмінам не діє."""
+    if admin:
+        return ""
+    st, until = await asyncio.to_thread(ss.cooldown_take, cfg, email, action, extra)
+    if st == ss.OK:
+        return ""
+    await asyncio.to_thread(ss.log_event, cfg, email, action, "", "-", "cooldown_" + st)
+    log.info(f"ss-cooldown user={email} action={action} status={st}")
+    return ss.cooldown_text(st, until)
+
+
+_user_diag_sem = asyncio.Semaphore(3)    # кожна перевірка — SNMP на всі свічі; паралельно не більше трьох
+
+
+async def ss_click(cfg: dict, event: dict, fn: str, email: str, admin: bool) -> dict:
+    """Дії самообслуговування. Ціль (IP) ніколи не береться з параметрів кнопки чи форми — лише з визначення на сервері."""
     new = {"actionResponse": {"type": "NEW_MESSAGE"}}
+    if fn == "dlg_notify":
+        idn = await asyncio.to_thread(ss.get_ident, cfg, email)
+        return ui.dlg_notify(f"{idn['ip']} ({ss.KIND_TEXT[idn['kind']]})" if idn else "")
+    if fn == "submit_notify":
+        return await notify_submit(cfg, event, email, admin)
+    # ss_check / ss_ident: одноразове посилання на картці (замінює її)
     if not is_dm(event):   # посилання в груповому просторі могли б відкрити інші люди від імені того, хто натиснув
-        return {**new, "text": "Визначення пристрою — лише в особистому чаті з ботом."}
+        return {**new, "text": "Перевірка підключення — лише в особистому чаті з ботом."}
+    why = await take(cfg, email, "link", admin)
+    if why:
+        return {**new, "text": why}
     space = (event.get("space") or {}).get("name", "")
     thread = ((event.get("message") or {}).get("thread") or {}).get("name", "")
-    tok, wait = await asyncio.to_thread(ss.mint, cfg, email, "ident", space if SPACE_RE.match(space) else "",
-                                        thread if THREAD_RE.match(thread) else "",
-                                        event_msg(event) if MSG_RE.match(event_msg(event)) else "")
-    if not tok:
-        return {**new, "text": f"⏳ Посилання вже видано — нове можна отримати через {wait} с."}
-    log.info(f"ss-mint user={email} action=ident")
+    tok, _ = await asyncio.to_thread(ss.mint, cfg, email, "check", space if SPACE_RE.match(space) else "",
+                                     thread if THREAD_RE.match(thread) else "",
+                                     event_msg(event) if MSG_RE.match(event_msg(event)) else "")
+    log.info(f"ss-mint user={email} action=check")
     url = cfg.get("netdiag_selfservice_base_url").rstrip("/") + "/i/" + tok
     return {**new, **ui.ss_link_card(url, ss.TOKEN_TTL // 60)}
+
+
+async def user_check(cfg: dict, t: dict, ip: str, kind: str) -> None:
+    """Спрощена перевірка для користувача: висновок без технічних деталей, замінює картку з посиланням."""
+    email = t["email"]
+    code, med = "vpn", "VPN"
+    if kind != ss.VPN:
+        try:
+            async with _user_diag_sem:
+                res = await asyncio.wait_for(asyncio.to_thread(netdiag.diagnose_fast, cfg, ip), timeout=25)
+            code, med = ss.simplify(res)
+        except Exception as e:
+            log.error(f"ss-check user={email} ip={ip} failed: {type(e).__name__}")
+            code, med = "not_seen", "—"
+    await asyncio.to_thread(ss.log_event, cfg, email, "check", ip, kind, code, med)
+    log.info(f"ss-check user={email} ip={ip} kind={kind} result={code} medium={med}")
+    body = ui.check_card(code, med, ip, ss.KIND_TEXT[kind], ss.VERDICTS)
+    await asyncio.to_thread(deliver, cfg, t.get("space") or "", t.get("thread") or "", t.get("msg") or "", body)
+
+
+async def notify_submit(cfg: dict, event: dict, email: str, admin: bool) -> dict:
+    text = ss.sanitize_user_text(ui.form_text(event, "text", 600))
+    if len(text) < 3:
+        return ui.dialog_error("Опишіть проблему кількома словами.")
+    hook = (cfg.get("netdiag_it_notify_webhook") or "").strip()
+    if not hook.startswith("https://chat.googleapis.com/"):
+        return ui.dialog_error("Канал звернень ще не налаштовано — зверніться до IT іншим способом.")
+    why = await take(cfg, email, "notify", admin)
+    if why:
+        return ui.dialog_error(why)
+    idn = await asyncio.to_thread(ss.get_ident, cfg, email)
+    last = await asyncio.to_thread(ss.last_result, cfg, email, "check")
+    dev = f"{idn['ip']} ({ss.KIND_TEXT[idn['kind']]})" if idn else "не визначено"
+    chk = "—"
+    if last and last.get("result") in ss.VERDICTS:
+        chk = f"{ss.VERDICTS[last['result']][0]}" + (f", {last['detail']}" if last.get("detail") else "") + \
+              f" ({time.strftime('%H:%M', time.localtime(last['ts']))})"
+    msg = f"📩 *Звернення в IT*\nВід: {email}\nПристрій: {dev}\nОстання перевірка: {chk}\nТекст: {text}"
+    try:
+        async with httpx.AsyncClient(timeout=10) as c:
+            r = await c.post(hook, json={"text": msg})
+        ok = r.status_code < 300
+    except Exception as e:
+        log.error(f"ss-notify user={email} send failed: {type(e).__name__}")   # без URL: він секрет
+        ok = False
+    await asyncio.to_thread(ss.log_event, cfg, email, "notify", idn["ip"] if idn else "", idn["kind"] if idn else "-",
+                            "sent" if ok else "send_failed", text[:200])
+    log.info(f"ss-notify user={email} ok={ok}")
+    if not ok:
+        return ui.dialog_error("Не вдалося надіслати звернення — спробуйте пізніше.")
+    return {"actionResponse": {"type": "DIALOG", "dialogAction": {"actionStatus": {
+        "statusCode": "OK", "userFacingMessage": "Звернення надіслано в IT."}}}}
 
 
 async def settings_click(cfg: dict, event: dict, fn: str, prm: dict, email: str) -> dict:
@@ -905,6 +1000,20 @@ async def settings_click(cfg: dict, event: dict, fn: str, prm: dict, email: str)
         log.info(f"settings user={email} {k}={len(nets)} nets")
         return {"actionResponse": {"type": "DIALOG", "dialogAction": {"actionStatus": {
             "statusCode": "OK", "userFacingMessage": f"Збережено: {len(nets)} мереж."}}}}
+    if fn == "dlg_cooldowns":
+        cds = {**roles.SETTING_DEFAULTS["user_cooldowns"], **(roles.get_setting(cfg, "user_cooldowns") or {})}
+        return ui.dlg_cooldowns(roles.COOLDOWN_ACTIONS, cds, roles.human_duration)
+    if fn == "submit_cooldowns":
+        out = {}
+        for k, title in roles.COOLDOWN_ACTIONS.items():
+            ok, v, err = roles.parse_duration(ui.form_value(event, f"cd_{k}"))
+            if not ok:
+                return ui.dialog_error(f"{title}: {err}")
+            out[k] = v
+        await asyncio.to_thread(roles.set_setting, cfg, "user_cooldowns", out, email)
+        log.info(f"settings user={email} user_cooldowns={out}")
+        return {"actionResponse": {"type": "DIALOG", "dialogAction": {"actionStatus": {
+            "statusCode": "OK", "userFacingMessage": "Затримки збережено."}}}}
     if fn == "set_ss":
         v = prm.get("v") == "1"
         await asyncio.to_thread(roles.set_setting, cfg, "selfservice_enabled", v, email)
@@ -952,8 +1061,8 @@ async def card_clicked(cfg: dict, event: dict, email: str) -> dict:
         return {**new, **await asyncio.to_thread(netdiag_pa.blocks_card, cfg)}
     if fn == "show_home":
         return {**new, **ui.home(email, pa, settings=is_dm(event))}
-    if fn == "ss_ident":
-        return await ss_ident_click(cfg, event, email)
+    if fn in SS_FNS:
+        return await ss_click(cfg, event, fn, email, admin=True)
 
     # --- налаштування (лише адмін і лише в особистому чаті)
     if fn in SETTINGS_FNS:

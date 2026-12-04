@@ -70,7 +70,7 @@ def home(email: str, pa: bool, settings: bool = False) -> dict:
                     button("Журнал дій", "pa_log", icon="history")]
     if settings:
         buttons += [button("Налаштування", "set_show", icon="settings"),
-                    button("Визначити мій пристрій", "ss_ident", icon="devices")]
+                    button("Перевірити як користувач", "ss_check", icon="network_check")]
     widgets = [
         {"textParagraph": {"text": "Оберіть дію кнопкою або напишіть команду. Просто IP у чат — одразу діагностика."}},
         {"buttonList": {"buttons": buttons}},
@@ -87,15 +87,15 @@ def home(email: str, pa: bool, settings: bool = False) -> dict:
 
 
 # ============================================================================ самообслуговування (E1)
-USER_HOME_TEXT = ("Самообслуговування мережі. Спершу бот має визначити ваш пристрій: натисніть кнопку і відкрийте "
-                  "посилання <b>на тому пристрої</b>, з яким проблема. Перевірка підключення, якість з'єднання, "
-                  "інтернет на годину і звернення до IT зʼявляться згодом.")
+USER_HOME_TEXT = ("Самообслуговування мережі. «Перевірити моє підключення» дасть посилання — відкрийте його "
+                  "<b>на тому пристрої</b>, з яким проблема. Результат зʼявиться тут.")
 
 
 def user_home(note: str = "") -> dict:
     """Картка звичайного користувача. E2: лише «Визначити мій пристрій»."""
     widgets = [{"textParagraph": {"text": USER_HOME_TEXT}},
-               {"buttonList": {"buttons": [button("Визначити мій пристрій", "ss_ident", icon="devices", filled=True)]}}]
+               {"buttonList": {"buttons": [button("Перевірити моє підключення", "ss_check", icon="network_check", filled=True),
+                                           button("Повідомити IT", "dlg_notify", dialog=True, icon="support_agent")]}}]
     if note:
         widgets.append({"textParagraph": {"text": netdiag._c(note, netdiag.GREY)}})
     return {"fallbackText": "Самообслуговування мережі",
@@ -115,8 +115,39 @@ def ss_link_card(url: str, ttl_min: int) -> dict:
                                              "type": "FILLED", "onClick": {"openLink": {"url": url}}}]}}]}]}}]}
 
 
+def check_card(code: str, medium: str, ip: str, kind_text: str, verdicts: dict) -> dict:
+    head, advice = verdicts[code]
+    w = [{"decoratedText": {"topLabel": f"Ваш пристрій: {netdiag._e(ip)} · {netdiag._e(kind_text)}"
+                                        + (f" · {netdiag._e(medium)}" if medium and medium != "—" else ""),
+                            "text": f"<b>{netdiag._e(head)}</b>", "wrapText": True}},
+         {"textParagraph": {"text": netdiag._e(advice)}},
+         {"buttonList": {"buttons": [button("Повідомити IT", "dlg_notify", dialog=True, icon="support_agent"),
+                                     button("Перевірити ще раз", "ss_check", icon="refresh"), back_button()]}}]
+    return {"fallbackText": head, "cardsV2": [{"cardId": "ss_check", "card": {
+        "header": {"title": "Перевірка підключення"}, "sections": [{"widgets": w}]}}]}
+
+
+def dlg_notify(ident: str) -> dict:
+    w = [{"textParagraph": {"text": "Опишіть коротко, що не працює. Звернення побачить служба IT"
+                                    + (f"; ваш пристрій: <b>{netdiag._e(ident)}</b>." if ident else
+                                       ". Пристрій не визначено — за можливості спершу «Перевірити моє підключення».")}},
+         {"textInput": {"name": "text", "label": "Що сталося", "type": "MULTIPLE_LINE"}}]
+    return _dialog("Повідомити IT", w, "submit_notify", "Надіслати")
+
+
+def dlg_cooldowns(actions: dict, cds: dict, human) -> dict:
+    w = [{"textParagraph": {"text": "Як часто користувач може повторювати дію: число і одиниця <b>с / хв / год</b> "
+                                    "(напр. «30 с», «10 хв», «1 год»). <b>0</b> — без затримки, <b>порожньо</b> — дію вимкнено. "
+                                    "На адмінів не діє."}}]
+    for k, title in actions.items():
+        v = cds.get(k)
+        w.append({"textInput": {"name": f"cd_{k}", "label": title, "type": "SINGLE_LINE",
+                                "value": "" if v is None else human(v).replace("без затримки", "0")}})
+    return _dialog("Затримки дій користувача", w, "submit_cooldowns", "Зберегти")
+
+
 def settings_card(groups: list[str], breakglass: str, ss_cfg: bool, ss_db: bool, log_rows: list,
-                  nets: dict | None = None, titles: dict | None = None) -> dict:
+                  nets: dict | None = None, titles: dict | None = None, cooldowns: str = "") -> dict:
     gl = "\n".join(f"• {netdiag._e(g)}" + (" <i>(з конфігу, завжди)</i>" if g == breakglass else "") for g in groups) \
         or "—"
     if not ss_cfg:
@@ -132,6 +163,9 @@ def settings_card(groups: list[str], breakglass: str, ss_cfg: bool, ss_db: bool,
                    {"v": "0" if ss_db else "1"}, icon="toggle_on" if ss_db else "toggle_off"),
             back_button()]}},
     ]
+    if cooldowns:
+        widgets.append({"decoratedText": {"topLabel": "Затримки дій користувача", "text": cooldowns, "wrapText": True,
+                                          "button": button("Змінити", "dlg_cooldowns", dialog=True)}})
     for key, lst in (nets or {}).items():
         widgets.append({"decoratedText": {"topLabel": (titles or {}).get(key, key),
                                           "text": ", ".join(netdiag._e(n) for n in lst) or "—", "wrapText": True,
