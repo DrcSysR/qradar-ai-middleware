@@ -375,3 +375,121 @@ def test_diag_wifi_checked_before_vm(cfg, monkeypatch):
     monkeypatch.setattr(netdiag, "ip_to_mac", lambda c, ip: {"mac": "00:50:56:aa:bb:cc", "ifname": "vlan104"})
     r = netdiag.diagnose_fast(cfg, "172.17.104.21")
     assert r["medium"] == "wifi" and traced == []
+
+
+# ---- E4a: unblock home IP from outside (Cloud Run page -> Pub/Sub -> bot)
+import netdiag_pa  # noqa: E402
+
+
+@pytest.fixture
+def pa_calls(cfg, monkeypatch):
+    calls = []
+    monkeypatch.setattr(netdiag_pa, "execute", lambda c, p, u, aid="": calls.append((p, u)) or (True, "wan-block: знято"))
+    cfg["netdiag_unblock_base_url"] = "https://netdiag-whoami-x.a.run.app"
+    cfg["netdiag_unblock_subscription"] = "projects/me-network-diagnistics/subscriptions/netdiag-unblock-bot"
+    return calls
+
+
+def _utok(cfg, who=USER, action="unblock"):
+    return ss.mint(cfg, who, action, "spaces/A", "spaces/A/threads/T")[0]
+
+
+def test_unblock_ok_then_ip_cooldown_for_other_user(cfg, pa_calls):
+    assert run(nb.user_unblock(cfg, _utok(cfg), "93.75.1.2")) == "ok"
+    assert pa_calls == [({"op": "unblock", "ip": "93.75.1.2"}, USER)]
+    assert "знято" in str(cfg["_posted"][-1])
+    other = "user2@modern-expo.com"
+    assert run(nb.user_unblock(cfg, _utok(cfg, other), "93.75.1.2")) == "cooldown"     # same IP, other user
+    assert len(pa_calls) == 1
+
+
+def test_unblock_token_single_use_and_action_bound(cfg, pa_calls):
+    tok = _utok(cfg)
+    assert run(nb.user_unblock(cfg, tok, "93.75.1.2")) == "ok"
+    assert run(nb.user_unblock(cfg, tok, "93.75.1.3")) == "bad_token"
+    assert run(nb.user_unblock(cfg, _utok(cfg, action="check"), "93.75.1.4")) == "wrong_action"
+    assert run(nb.user_unblock(cfg, "x" * 32, "93.75.1.5")) == "bad_token"
+    assert len(pa_calls) == 1
+
+
+@pytest.mark.parametrize("ip,code", [("188.163.216.100", "corp"), ("172.17.104.10", "not_home"),
+                                     ("172.20.22.5", "not_home"), ("10.1.1.1", "not_home"), ("1.2.3", "bad_ip")])
+def test_unblock_refuses_non_home_ips(cfg, pa_calls, ip, code):
+    assert run(nb.user_unblock(cfg, _utok(cfg), ip)) == code
+    assert pa_calls == []
+
+
+def test_unblock_refuses_admin_block(cfg, pa_calls):
+    netdiag_pa._blocks_db(cfg, "INSERT INTO pa_blocks VALUES(?,?,?,?,1,NULL)", ("93.75.9.9", 1, ADMIN, "brute"))
+    assert run(nb.user_unblock(cfg, _utok(cfg), "93.75.9.9")) == "admin_block"
+    assert pa_calls == [] and "адміністратором" in str(cfg["_posted"][-1])
+
+
+def test_unblock_admin_block_check_fails_closed(cfg, pa_calls, monkeypatch):
+    real = nb.netdiag.db
+    monkeypatch.setattr(nb.netdiag, "db", lambda c: (_ for _ in ()).throw(RuntimeError("db down")))
+    assert nb._admin_block(cfg, "93.75.1.2") is True
+    monkeypatch.setattr(nb.netdiag, "db", real)
+
+
+def test_unblock_token_rejected_on_internal_page(cfg, pa_calls):
+    r = run(nb.ss_post(_utok(cfg), Req(NGINX2, "172.17.104.10")))
+    assert r.status_code == 403 and pa_calls == []
+
+
+def test_unblock_selfservice_off(cfg, pa_calls):
+    tok = _utok(cfg)
+    roles.set_setting(cfg, "selfservice_enabled", False, ADMIN)
+    assert run(nb.user_unblock(cfg, tok, "93.75.1.2")) == "no_role"
+    assert pa_calls == []
+
+
+def test_unblock_button_only_when_configured(cfg, pa_calls):
+    assert "ss_unblock" in str(nb.ui.user_home("", nb.unblock_on(cfg)))
+    cfg["netdiag_unblock_subscription"] = ""
+    assert "ss_unblock" not in str(nb.ui.user_home("", nb.unblock_on(cfg)))
+
+
+def test_unblock_link_uses_fragment(cfg, pa_calls):
+    r = run(nb.ss_click(cfg, dm_click("ss_unblock"), "ss_unblock", USER, False))
+    url = str(r)
+    assert "https://netdiag-whoami-x.a.run.app/u#" in url and "/i/" not in url
+
+
+def test_pubsub_pull_drops_stale_and_acks(cfg, monkeypatch):
+    import base64 as b64
+    import json as js
+    import time as tm
+    now = tm.strftime("%Y-%m-%dT%H:%M:%S", tm.gmtime())
+    old = tm.strftime("%Y-%m-%dT%H:%M:%S", tm.gmtime(tm.time() - 3600))
+    msgs = [{"ackId": "a1", "message": {"data": b64.b64encode(js.dumps({"t": "T" * 32, "ip": "93.75.1.2"}).encode()).decode(),
+                                        "publishTime": now + ".1Z"}},
+            {"ackId": "a2", "message": {"data": b64.b64encode(js.dumps({"t": "S" * 32, "ip": "93.75.1.3"}).encode()).decode(),
+                                        "publishTime": old + ".1Z"}},
+            {"ackId": "a3", "message": {"data": "!!notbase64", "publishTime": now + "Z"}}]
+    acked = []
+
+    class R:
+        def __init__(self, j=None): self._j = j or {}
+        def raise_for_status(self): pass
+        def json(self): return self._j
+
+    class S:
+        def post(self, url, json, timeout):
+            if url.endswith(":pull"):
+                return R({"receivedMessages": msgs})
+            acked.extend(json["ackIds"])
+            return R()
+    monkeypatch.setattr(nb, "_pubsub", lambda c: S())
+    out = nb.pubsub_pull(cfg, "projects/p/subscriptions/s")
+    assert out == [{"t": "T" * 32, "ip": "93.75.1.2"}] and acked == ["a1", "a2", "a3"]
+
+
+def test_pubsub_pull_read_timeout_is_empty(cfg, monkeypatch):
+    import requests
+
+    class S:
+        def post(self, url, json, timeout):
+            raise requests.exceptions.ReadTimeout()
+    monkeypatch.setattr(nb, "_pubsub", lambda c: S())
+    assert nb.pubsub_pull(cfg, "projects/p/subscriptions/s") == []
