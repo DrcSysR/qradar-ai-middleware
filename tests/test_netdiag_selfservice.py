@@ -483,3 +483,13 @@ def test_pubsub_pull_drops_stale_and_acks(cfg, monkeypatch):
     monkeypatch.setattr(nb, "_pubsub", lambda c: S())
     out = nb.pubsub_pull(cfg, "projects/p/subscriptions/s")
     assert out == [{"t": "T" * 32, "ip": "93.75.1.2"}] and acked == ["a1", "a2", "a3"]
+
+
+def test_pubsub_pull_read_timeout_is_empty(cfg, monkeypatch):
+    import requests
+
+    class S:
+        def post(self, url, json, timeout):
+            raise requests.exceptions.ReadTimeout()
+    monkeypatch.setattr(nb, "_pubsub", lambda c: S())
+    assert nb.pubsub_pull(cfg, "projects/p/subscriptions/s") == []

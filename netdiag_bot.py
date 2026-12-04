@@ -1059,8 +1059,12 @@ def _pubsub(cfg: dict):
 
 def pubsub_pull(cfg: dict, sub: str) -> list[dict]:
     """Pull and ACK at once (at-most-once: a token is single-use anyway). Messages older than the token TTL are dropped."""
+    import requests   # AuthorizedSession is requests-based
     s = _pubsub(cfg)
-    r = s.post(f"https://pubsub.googleapis.com/v1/{sub}:pull", json={"maxMessages": 10}, timeout=40)
+    try:
+        r = s.post(f"https://pubsub.googleapis.com/v1/{sub}:pull", json={"maxMessages": 10}, timeout=(10, 40))
+    except requests.exceptions.ReadTimeout:
+        return []        # an empty pull may be held open by Google: that is "no messages", not an error
     r.raise_for_status()
     msgs = r.json().get("receivedMessages") or []
     if msgs:
