@@ -110,13 +110,13 @@ def test_redeem_internal_posts_to_thread(cfg):
     r = run(nb.ss_post(tok, Req(NGINX2, "172.17.104.10")))
     assert r.status_code == 200
     sp, th, body = cfg["_posted"][0]
-    assert (sp, th) == ("spaces/A", "spaces/A/threads/T") and "172.17.104.10" in body["text"]
+    assert (sp, th) == ("spaces/A", "spaces/A/threads/T") and "172.17.104.10" in str(body)
 
 
 def test_redeem_from_denied_net_refused(cfg):
     tok, _ = ss.mint(cfg, USER, "ident", "spaces/A", "")
     r = run(nb.ss_post(tok, Req(NGINX2, "172.18.48.20")))
-    assert r.status_code == 403 and "⛔" in cfg["_posted"][0][2]["text"]
+    assert r.status_code == 403 and "⛔" in str(cfg["_posted"][0][2])
 
 
 def test_redeem_after_selfservice_switched_off(cfg):
@@ -146,3 +146,32 @@ def test_parse_nets():
     assert roles.parse_nets("172.17.104.0/22\n10.0.0.1/24") == (["172.17.104.0/22", "10.0.0.0/24"], "")
     assert roles.parse_nets("0.0.0.0/0")[0] is None
     assert roles.parse_nets("bad")[0] is None
+
+
+def test_click_responses_update_in_place_with_back(cfg):
+    import netdiag_ui as ui
+    r = ui.as_screen({"actionResponse": {"type": "NEW_MESSAGE"}, "text": "hello"})
+    assert r["actionResponse"]["type"] == "UPDATE_MESSAGE" and "show_home" in str(r) and "hello" in str(r)
+    home = ui.as_screen({"actionResponse": {"type": "NEW_MESSAGE"}, **ui.user_home()})
+    assert home["actionResponse"]["type"] == "UPDATE_MESSAGE"
+    assert str(home).count("show_home") == 0                       # main card has no back button
+    dlg = {"actionResponse": {"type": "DIALOG"}}
+    assert ui.as_screen(dlg) is dlg
+
+
+def test_redeem_patches_link_card(cfg, monkeypatch):
+    patched = []
+    monkeypatch.setattr(nb, "chat_patch", lambda c, m, b: patched.append((m, b)) or True)
+    tok, _ = ss.mint(cfg, USER, "ident", "spaces/A", "spaces/A/threads/T", "spaces/A/messages/M1")
+    run(nb.ss_post(tok, Req(NGINX2, "172.17.104.10")))
+    assert patched and patched[0][0] == "spaces/A/messages/M1" and not cfg["_posted"]
+    assert "show_home" in str(patched[0][1])
+
+
+def test_result_page_has_close_button(cfg):
+    tok, _ = ss.mint(cfg, USER, "ident", "", "")
+    r = run(nb.ss_post(tok, Req(NGINX2, "172.17.104.10")))
+    html = r.body.decode()
+    assert 'id="close"' in html and "window.close()" in html
+    nonce = html.split('nonce="')[1].split('"')[0]
+    assert f"'nonce-{nonce}'" in r.headers["content-security-policy"]

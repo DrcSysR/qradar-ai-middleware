@@ -280,6 +280,38 @@ def chat_post(cfg: dict, space: str, body: dict, thread: str = "") -> bool:
     return True
 
 
+MSG_RE = re.compile(r"^spaces/[A-Za-z0-9_-]{1,64}/messages/[A-Za-z0-9_.-]{1,128}$")
+
+
+def chat_patch(cfg: dict, msg_name: str, body: dict) -> bool:
+    """Замінити вміст власного повідомлення застосунку (картка меню змінюється на місці, як у боті тривог)."""
+    if not MSG_RE.match(msg_name or ""):
+        return False
+    msg = {k: body.get(k) for k in ("text", "cardsV2")}
+    msg = {"text": msg["text"] or "", "cardsV2": msg["cardsV2"] or []}
+    try:
+        r = _chat(cfg).patch(f"https://chat.googleapis.com/v1/{msg_name}", params={"updateMask": "text,cardsV2"},
+                             json=msg, timeout=20)
+    except Exception as e:
+        log.error(f"chat_patch: {type(e).__name__}")
+        return False
+    if r.status_code >= 300:
+        log.error(f"chat_patch HTTP {r.status_code}: {r.text[:300]}")
+        return False
+    return True
+
+
+def event_msg(event: dict) -> str:
+    return (event.get("message") or {}).get("name", "")
+
+
+def deliver(cfg: dict, space: str, thread: str, msg_name: str, body: dict) -> bool:
+    """Асинхронний результат: спершу замінити картку, з якої натиснули (msg_name); не вийшло — новим повідомленням у тред."""
+    if msg_name and chat_patch(cfg, msg_name, body):
+        return True
+    return chat_post(cfg, space, body, thread)
+
+
 def spawn(coro) -> None:
     t = asyncio.create_task(coro)
     _bg_tasks.add(t)
@@ -296,10 +328,10 @@ def tag_action(body: dict, aid: str) -> dict:
     return body
 
 
-async def diag_async(cfg: dict, raw: str, pa: bool, space: str, thread: str, email: str, aid: str) -> None:
+async def diag_async(cfg: dict, raw: str, pa: bool, space: str, thread: str, email: str, aid: str, msg: str = "") -> None:
     t0 = time.monotonic()
-    body = tag_action(await diag_body(cfg, raw, pa), aid)
-    ok = await asyncio.to_thread(chat_post, cfg, space, body, thread)
+    body = ui.screen(tag_action(await diag_body(cfg, raw, pa), aid))
+    ok = await asyncio.to_thread(deliver, cfg, space, thread, msg, body)
     log.info(f"[#{aid}] diag done user={email} delivered={ok} in {time.monotonic() - t0:.1f}s thread={thread or '-'}")
 
 
@@ -638,17 +670,19 @@ async def ss_post(token: str, request: Request):
     await asyncio.to_thread(ss.log_event, cfg, email, "ident", ip, kind, "ok" if ok else "refused")
     log.info(f"ss-redeem user={email} ip={ip} kind={kind}")
     e = netdiag._e
+    nonce = secrets.token_urlsafe(12)
     if ok:
         msg = f"✅ Пристрій визначено: <b>{e(ip)}</b> — {ss.KIND_TEXT[kind]}."
-        html = ss.page("Готово", f"Ваш пристрій: <b>{e(ip)}</b> ({ss.KIND_TEXT[kind]}). Результат — у чаті з ботом, цю сторінку можна закрити.")
+        html = ss.page("Готово", f"Ваш пристрій: <b>{e(ip)}</b> ({ss.KIND_TEXT[kind]}). Результат — у чаті з ботом, цю сторінку можна закрити.",
+                       nonce=nonce, close=True)
     else:
         msg = (f"⛔ Адреса {e(ip)} — {ss.KIND_TEXT[kind]}. Звідси самообслуговування недоступне: відкрийте посилання з "
                "робочого компʼютера в офісі або з підключеним VPN.")
-        html = ss.page("Недоступно з цього пристрою", msg)
-    if t.get("space"):
-        spawn(asyncio.to_thread(chat_post, cfg, t["space"], {"text": msg.replace("<b>", "*").replace("</b>", "*")},
-                                t.get("thread") or ""))
-    return _ss_html(html, 200 if ok else 403)
+        html = ss.page("Недоступно з цього пристрою", msg, nonce=nonce, close=True)
+    if t.get("space") or t.get("msg"):
+        spawn(asyncio.to_thread(deliver, cfg, t.get("space") or "", t.get("thread") or "", t.get("msg") or "",
+                                ui.screen({"text": msg})))
+    return _ss_html(html, 200 if ok else 403, nonce=nonce)
 
 
 @app.post("/chat")
@@ -688,7 +722,7 @@ async def chat(request: Request):
         return JSONResponse(await user_event(cfg, event, email, note))
     if etype == "CARD_CLICKED":
         try:
-            return JSONResponse(await in_thread(cfg, event, await card_clicked(cfg, event, email)))
+            return JSONResponse(ui.as_screen(await card_clicked(cfg, event, email)))
         except Exception as e:
             log.exception(f"card click failed: {e}")
             if event.get("isDialogEvent"):
@@ -817,10 +851,10 @@ async def user_event(cfg: dict, event: dict, email: str, note: str = "") -> dict
             log.info(f"user-deny user={email} fn={fn or '-'}")
             if event.get("isDialogEvent"):
                 return ui.dialog_error(USER_DENY)
-            return {"actionResponse": {"type": "NEW_MESSAGE"}, "text": "⛔ " + USER_DENY}
+            return ui.as_screen({"actionResponse": {"type": "NEW_MESSAGE"}, "text": "⛔ " + USER_DENY})
         if fn == "ss_ident":
-            return await in_thread(cfg, event, await ss_ident_click(cfg, event, email))
-        return await in_thread(cfg, event, {"actionResponse": {"type": "NEW_MESSAGE"}, **ui.user_home(note)})
+            return ui.as_screen(await ss_ident_click(cfg, event, email))
+        return ui.as_screen({"actionResponse": {"type": "UPDATE_MESSAGE"}, **ui.user_home(note)})
     log.info(f"user-home user={email} event={etype}")
     return ui.user_home(note)
 
@@ -840,7 +874,8 @@ async def ss_ident_click(cfg: dict, event: dict, email: str) -> dict:
     space = (event.get("space") or {}).get("name", "")
     thread = ((event.get("message") or {}).get("thread") or {}).get("name", "")
     tok, wait = await asyncio.to_thread(ss.mint, cfg, email, "ident", space if SPACE_RE.match(space) else "",
-                                        thread if THREAD_RE.match(thread) else "")
+                                        thread if THREAD_RE.match(thread) else "",
+                                        event_msg(event) if MSG_RE.match(event_msg(event)) else "")
     if not tok:
         return {**new, "text": f"⏳ Посилання вже видано — нове можна отримати через {wait} с."}
     log.info(f"ss-mint user={email} action=ident")
@@ -944,8 +979,8 @@ async def card_clicked(cfg: dict, event: dict, email: str) -> dict:
         # усе — в один тред: тред повідомлення з кнопкою (меню або картка в треді меню).
         # На телефоні купа окремих тредів незручна (відгук користувача 12.11).
         thread = ((event.get("message") or {}).get("thread") or {}).get("name", "")
-        spawn(diag_async(cfg, raw, pa, space, thread, email, aid))
-        note = f"🔎 Діагностую {target}… результат прийде окремим повідомленням за кілька секунд."
+        spawn(diag_async(cfg, raw, pa, space, thread, email, aid, event_msg(event)))
+        note = f"🔎 Діагностую {target}… результат зʼявиться тут за кілька секунд."
         if fn == "submit_diag":
             return {"actionResponse": {"type": "DIALOG", "dialogAction": {"actionStatus": {
                 "statusCode": "OK", "userFacingMessage": note}}}}
@@ -1014,7 +1049,7 @@ async def card_clicked(cfg: dict, event: dict, email: str) -> dict:
         space = (event.get("space") or {}).get("name", "")
         thread = ((event.get("message") or {}).get("thread") or {}).get("name", "")
         tag_action(body, aid)
-        delivered = await asyncio.to_thread(chat_post, cfg, space, body, thread)
+        delivered = await asyncio.to_thread(deliver, cfg, space, thread, event_msg(event), ui.screen(body))
         log.info(f"[#{aid}] pa done ok={ok} delivered={delivered} thread={thread or '-'}")
         if delivered:
             return {"actionResponse": {"type": "DIALOG", "dialogAction": {"actionStatus": {

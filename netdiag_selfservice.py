@@ -45,6 +45,10 @@ CREATE INDEX IF NOT EXISTS ss_log_ts ON ss_log(ts);
 def _db(cfg: dict):
     con = netdiag.db(cfg)
     con.executescript(roles.SETTINGS_SQL + SS_SQL)
+    # CREATE TABLE IF NOT EXISTS не додає колонок у вже створену таблицю (E2 04.12 жила без msg)
+    if "msg" not in {r[1] for r in con.execute("PRAGMA table_info(ss_tokens)")}:
+        con.execute("ALTER TABLE ss_tokens ADD COLUMN msg TEXT")
+        con.commit()
     return con
 
 
@@ -87,7 +91,7 @@ def classify(cfg: dict, ip: str) -> str:
 
 
 # ============================================================================ токени
-def mint(cfg: dict, email: str, action: str, space: str, thread: str) -> tuple[str | None, int]:
+def mint(cfg: dict, email: str, action: str, space: str, thread: str, msg: str = "") -> tuple[str | None, int]:
     """-> (token, 0) або (None, секунд до наступної спроби)."""
     now = int(time.time())
     con = _db(cfg)
@@ -99,8 +103,8 @@ def mint(cfg: dict, email: str, action: str, space: str, thread: str) -> tuple[s
                 return None, MINT_GAP - (now - last)
             con.execute("DELETE FROM ss_tokens WHERE exp < ?", (now - 86400,))
             tok = secrets.token_urlsafe(24)
-            con.execute("INSERT INTO ss_tokens (token, email, action, space, thread, created, exp) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                        (tok, email, action, space, thread, now, now + TOKEN_TTL))
+            con.execute("INSERT INTO ss_tokens (token, email, action, space, thread, msg, created, exp) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (tok, email, action, space, thread, msg, now, now + TOKEN_TTL))
         return tok, 0
     finally:
         con.close()
@@ -132,7 +136,7 @@ def redeem(cfg: dict, token: str, ip: str) -> dict | None:
                               (now, ip, token, now))
             if cur.rowcount != 1:
                 return None
-            r = con.execute("SELECT email, action, space, thread FROM ss_tokens WHERE token = ?", (token,)).fetchone()
+            r = con.execute("SELECT email, action, space, thread, msg FROM ss_tokens WHERE token = ?", (token,)).fetchone()
         return dict(r)
     finally:
         con.close()
@@ -150,14 +154,21 @@ def remember(cfg: dict, email: str, ip: str, kind: str) -> None:
 
 
 # ============================================================================ сторінка
-def page(title: str, body: str, form_token: str = "", nonce: str = "") -> str:
-    """Мінімальна сторінка без зовнішніх ресурсів. form_token -> форма POST з автосабмітом (inline-скрипт з nonce)."""
+def page(title: str, body: str, form_token: str = "", nonce: str = "", close: bool = False) -> str:
+    """Мінімальна сторінка без зовнішніх ресурсів. form_token -> форма POST з автосабмітом (inline-скрипт з nonce);
+    close -> кнопка «Закрити» (window.close(); браузер може не дозволити закрити вкладку — тоді підказка)."""
     e = netdiag._e
     form = ""
     if form_token:
         form = (f'<form id="f" method="post" action="/i/{form_token}">'
                 '<button type="submit">Визначити цей пристрій</button></form>'
                 f'<script nonce="{nonce}">document.getElementById("f").submit();</script>')
+    elif close and nonce:
+        form = ('<p><button id="close" type="button">Закрити</button></p>'
+                '<p id="hint" style="display:none;color:#5f6368">Браузер не дозволив закрити вкладку — закрийте її вручну.</p>'
+                f'<script nonce="{nonce}">document.getElementById("close").addEventListener("click",function(){{'
+                'window.close();setTimeout(function(){document.getElementById("hint").style.display="block";},300);});'
+                '</script>')
     return ("<!doctype html><html lang=\"uk\"><head><meta charset=\"utf-8\">"
             "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
             f"<title>{e(title)}</title><style>body{{font-family:sans-serif;max-width:36em;margin:3em auto;padding:0 1em}}"

@@ -130,7 +130,7 @@ def settings_card(groups: list[str], breakglass: str, ss_cfg: bool, ss_db: bool,
             button("Групи адмінів…", "dlg_admin_groups", dialog=True, icon="group"),
             button("Вимкнути самообслуговування" if ss_db else "Увімкнути самообслуговування", "set_ss",
                    {"v": "0" if ss_db else "1"}, icon="toggle_on" if ss_db else "toggle_off"),
-            button("Меню", "show_home", icon="menu")]}},
+            back_button()]}},
     ]
     for key, lst in (nets or {}).items():
         widgets.append({"decoratedText": {"topLabel": (titles or {}).get(key, key),
@@ -163,6 +163,47 @@ def dlg_nets(key: str, title: str, nets: list[str]) -> dict:
     return _dialog(title, w, "submit_nets", "Зберегти", {"k": key})
 
 
+# ============================================================================ навігація «на місці» (як у боті тривог)
+# Кнопки меню не створюють нових повідомлень у треді: картка, на якій натиснули, замінюється (UPDATE_MESSAGE), а на
+# кожному підекрані є «◀ Меню». Діалоги закриваються, їхній результат теж замінює картку (chat_patch).
+HOME_IDS = ("home", "user_home")
+
+
+def back_button() -> dict:
+    return button("◀ Меню", "show_home")
+
+
+def _has_back(card: dict) -> bool:
+    for sec in card.get("sections") or []:
+        for w in sec.get("widgets") or []:
+            for b in (w.get("buttonList") or {}).get("buttons") or []:
+                if ((b.get("onClick") or {}).get("action") or {}).get("function") == "show_home":
+                    return True
+    return False
+
+
+def screen(body: dict) -> dict:
+    """Тіло повідомлення -> «екран»: голий текст стає карткою, до будь-якої картки (крім головної) — «◀ Меню»."""
+    body = {k: v for k, v in body.items() if k != "actionResponse"}
+    if not body.get("cardsV2"):
+        txt = body.get("text") or ""
+        return {"fallbackText": txt[:100], "cardsV2": [{"cardId": "note", "card": {"sections": [{"widgets": [
+            {"textParagraph": {"text": txt}}, {"buttonList": {"buttons": [back_button()]}}]}]}}]}
+    card = body["cardsV2"][0]["card"]
+    if body["cardsV2"][0].get("cardId") not in HOME_IDS and not _has_back(card):
+        card.setdefault("sections", []).append({"widgets": [{"buttonList": {"buttons": [back_button()]}}]})
+    body.pop("text", None)
+    return body
+
+
+def as_screen(resp: dict) -> dict:
+    """Відповідь на клік: NEW_MESSAGE/UPDATE_MESSAGE -> UPDATE_MESSAGE того ж повідомлення; діалоги й порожні — як є."""
+    t = (resp.get("actionResponse") or {}).get("type")
+    if t not in ("NEW_MESSAGE", "UPDATE_MESSAGE"):
+        return resp
+    return {"actionResponse": {"type": "UPDATE_MESSAGE"}, **screen(resp)}
+
+
 def result_actions(ip: str | None, pa: bool, ai: dict | None = None) -> dict:
     """Секція з кнопками під карткою діагностики. ai = {"mac", "ip"} — лише для Wi-Fi: кнопка розширеної
     аналітики несе MAC, знайдений під час діагностики (аналіз іде за MAC, не за IP)."""
@@ -174,7 +215,7 @@ def result_actions(ip: str | None, pa: bool, ai: dict | None = None) -> dict:
         btns.append(button("Перевірити ще раз", "run_diag", {"ip": ip}, icon="refresh"))
         if pa:
             btns.append(button("Інтернет…", "dlg_inet", {"ip": ip}, dialog=True, icon="public"))
-    btns.append(button("Меню", "show_home", icon="menu"))
+    btns.append(back_button())
     return {"widgets": [{"buttonList": {"buttons": btns}}]}
 
 
