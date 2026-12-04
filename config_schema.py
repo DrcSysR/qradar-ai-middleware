@@ -329,6 +329,9 @@ SCHEMA = {
     "netdiag_rate_per_minute":            (int,  6),
     "netdiag_dhcp_hours":                 (int,  24),
     "netdiag_reply_budget_seconds":       (NUM,  26),
+    # Самообслуговування (E1, 2026-12-04): роль «користувач» для всього домену. Рівень розгортання; оперативний
+    # вимикач і групи адмінів — у налаштуваннях у БД (картка «Налаштування»). false = поведінка як до E1.
+    "netdiag_selfservice_enabled":        (bool, False),
     # Розширена аналітика Wi-Fi (netdiag_ai.py, 2026-11-13): факти за годину по MAC → LLM через власну чергу
     # ai_jobs у netdiag.db. Провайдер vertex (типово; знеособлені факти) або openai = llm01 (тоді hold:chat).
     "netdiag_ai_minutes":                 (int,  60),

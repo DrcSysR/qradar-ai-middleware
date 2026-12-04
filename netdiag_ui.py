@@ -13,6 +13,8 @@
 """
 from __future__ import annotations
 
+import time
+
 import netdiag
 import netdiag_pa
 
@@ -58,7 +60,7 @@ def memo(pa: bool) -> str:
 
 
 # ============================================================================ меню
-def home(email: str, pa: bool) -> dict:
+def home(email: str, pa: bool, settings: bool = False) -> dict:
     buttons = [button("Діагностика IP", "dlg_diag", dialog=True, icon="search", filled=True)]
     if pa:
         buttons += [button("Інтернет (tmp-inet)", "dlg_inet", dialog=True, icon="public"),
@@ -66,6 +68,8 @@ def home(email: str, pa: bool) -> dict:
                     button("Заблокувати IP", "dlg_block", dialog=True, icon="block"),
                     button("Заблоковані ботом", "pa_list", icon="list"),
                     button("Журнал дій", "pa_log", icon="history")]
+    if settings:
+        buttons.append(button("Налаштування", "set_show", icon="settings"))
     widgets = [
         {"textParagraph": {"text": "Оберіть дію кнопкою або напишіть команду. Просто IP у чат — одразу діагностика."}},
         {"buttonList": {"buttons": buttons}},
@@ -79,6 +83,61 @@ def home(email: str, pa: bool) -> dict:
                            "imageType": "CIRCLE",
                            "imageUrl": "https://fonts.gstatic.com/s/i/googlematerialicons/lan/v12/24px.svg"},
                 "sections": [{"widgets": widgets}]}}]}
+
+
+# ============================================================================ самообслуговування (E1)
+USER_HOME_TEXT = ("Тут з'являться дії самообслуговування: перевірка вашого підключення, якість з'єднання, "
+                  "інтернет на годину для вашого пристрою і звернення до IT. Зараз вони ще в розробці.")
+
+
+def user_home(note: str = "") -> dict:
+    """Картка звичайного користувача. На етапі E1 — заглушка без жодних дій."""
+    widgets = [{"textParagraph": {"text": USER_HOME_TEXT}}]
+    if note:
+        widgets.append({"textParagraph": {"text": netdiag._c(note, netdiag.GREY)}})
+    return {"fallbackText": "Самообслуговування мережі",
+            "cardsV2": [{"cardId": "user_home", "card": {
+                "header": {"title": "Мережа: самообслуговування", "subtitle": "Modern-Expo IT",
+                           "imageType": "CIRCLE",
+                           "imageUrl": "https://fonts.gstatic.com/s/i/googlematerialicons/lan/v12/24px.svg"},
+                "sections": [{"widgets": widgets}]}}]}
+
+
+def settings_card(groups: list[str], breakglass: str, ss_cfg: bool, ss_db: bool, log_rows: list) -> dict:
+    gl = "\n".join(f"• {netdiag._e(g)}" + (" <i>(з конфігу, завжди)</i>" if g == breakglass else "") for g in groups) \
+        or "—"
+    if not ss_cfg:
+        ss = "вимкнено в config.json (<code>netdiag_selfservice_enabled</code>) — роль «користувач» не видається"
+    else:
+        ss = "<b>увімкнено</b>" if ss_db else "<b>вимкнено</b> перемикачем нижче"
+    widgets = [
+        {"decoratedText": {"topLabel": "Групи адмінів", "text": gl, "wrapText": True}},
+        {"decoratedText": {"topLabel": "Самообслуговування для домену", "text": ss, "wrapText": True}},
+        {"buttonList": {"buttons": [
+            button("Групи адмінів…", "dlg_admin_groups", dialog=True, icon="group"),
+            button("Вимкнути самообслуговування" if ss_db else "Увімкнути самообслуговування", "set_ss",
+                   {"v": "0" if ss_db else "1"}, icon="toggle_on" if ss_db else "toggle_off"),
+            button("Меню", "show_home", icon="menu")]}},
+    ]
+    if log_rows:
+        lines = []
+        for r in log_rows[:8]:
+            t = time.strftime("%d.%m %H:%M", time.localtime(r["ts"]))
+            lines.append(f"{t} {netdiag._e(r['user'])}: {netdiag._e(r['k'])} = {netdiag._e(r['new'])[:120]}")
+        widgets.append({"textParagraph": {"text": "<b>Останні зміни</b>\n" + "\n".join(lines)}})
+    return {"fallbackText": "Налаштування бота",
+            "cardsV2": [{"cardId": "settings", "card": {
+                "header": {"title": "Налаштування", "subtitle": "ролі та самообслуговування"},
+                "sections": [{"widgets": widgets}]}}]}
+
+
+def dlg_admin_groups(groups: list[str], breakglass: str) -> dict:
+    extra = [g for g in groups if g != breakglass]
+    w = [{"textParagraph": {"text": f"Група <b>{netdiag._e(breakglass)}</b> з конфігу — адмін завжди, її тут не змінити. "
+                                    "Додаткові групи — по одній на рядок, лише домен компанії."}},
+         {"textInput": {"name": "groups", "label": "Додаткові групи адмінів", "type": "MULTIPLE_LINE",
+                        "value": "\n".join(extra)}}]
+    return _dialog("Групи адмінів", w, "submit_admin_groups", "Зберегти")
 
 
 def result_actions(ip: str | None, pa: bool, ai: dict | None = None) -> dict:

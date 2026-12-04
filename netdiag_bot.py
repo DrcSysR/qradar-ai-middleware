@@ -40,6 +40,7 @@ import netdiag
 import netdiag_ai
 import netdiag_oui
 import netdiag_pa
+import netdiag_roles as roles
 import netdiag_wired
 import netdiag_ui as ui
 import tracker
@@ -69,6 +70,7 @@ BOT_DEFAULTS = {
     "netdiag_rate_per_minute": 6,
     "netdiag_dhcp_hours": 24,
     "netdiag_reply_budget_seconds": 26,
+    "netdiag_selfservice_enabled": False,
 }
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
@@ -206,16 +208,33 @@ def in_group(cfg: dict, email: str, group: str) -> bool:
     return member
 
 
-def authorized(cfg: dict, email: str) -> bool:
-    email = (email or "").strip().lower()
-    if not EMAIL_RE.match(email):
-        return False
-    if email in {u.strip().lower() for u in cfg.get("netdiag_allowed_users") or []}:
+def group_exists(cfg: dict, group: str) -> bool:
+    """Чи існує група в Cloud Identity (перед збереженням у admin_groups). Помилка = False."""
+    try:
+        if group in _group_name:
+            return True
+        r = _ci(cfg).get(f"{CI_API}/groups:lookup", params={"groupKey.id": group}, timeout=10)
+        if r.status_code != 200:
+            return False
+        _group_name[group] = r.json()["name"]
         return True
-    if not email.endswith("@" + cfg.get("netdiag_allowed_domain").lower()):
+    except Exception as e:
+        log.error(f"group lookup failed ({group}): {type(e).__name__}")
         return False
-    group = (cfg.get("netdiag_allowed_group") or "").strip().lower()
-    return bool(group) and EMAIL_RE.match(group) is not None and in_group(cfg, email, group)
+
+
+def user_role(cfg: dict, email: str) -> str | None:
+    """admin | user | None — див. netdiag_roles. Поки самообслуговування вимкнене: admin = як старе authorized()."""
+    return roles.resolve_role(cfg, email, in_group)
+
+
+def authorized(cfg: dict, email: str) -> bool:
+    return user_role(cfg, email) is not None
+
+
+def is_dm(event: dict) -> bool:
+    sp = event.get("space") or {}
+    return sp.get("type") == "DM" or sp.get("spaceType") == "DIRECT_MESSAGE" or bool(sp.get("singleUserBotDm"))
 
 
 # ============================================================================ Chat API (асинхронні відповіді)
@@ -578,11 +597,18 @@ async def chat(request: Request):
     email = (user.get("email") or "").strip().lower() if user.get("type") == "HUMAN" else ""
     if etype not in ("MESSAGE", "ADDED_TO_SPACE", "CARD_CLICKED"):
         return JSONResponse({})
-    if not await asyncio.to_thread(authorized, cfg, email):
+    role = await asyncio.to_thread(user_role, cfg, email)
+    if role is None:
         log.info(f"deny user={email or '?'} event={etype}")
         if event.get("isDialogEvent"):
             return JSONResponse(ui.dialog_error("У вас немає доступу до діагностики мережі."))
         return JSONResponse({"text": "⛔ У вас немає доступу до діагностики мережі. Зверніться до NOC."})
+    note = ""
+    if role == roles.ADMIN and not is_dm(event) and await asyncio.to_thread(roles.selfservice_on, cfg):
+        # адмінські дії і технічні деталі — лише в особистому чаті (тут їх бачили б усі учасники простору)
+        role, note = roles.USER, "Адмінські функції доступні лише в особистому чаті з ботом."
+    if role == roles.USER:
+        return JSONResponse(await user_event(cfg, event, email, note))
     if etype == "CARD_CLICKED":
         try:
             return JSONResponse(await in_thread(cfg, event, await card_clicked(cfg, event, email)))
@@ -595,9 +621,13 @@ async def chat(request: Request):
     pa = await asyncio.to_thread(pa_allowed, cfg, email)
     if etype == "ADDED_TO_SPACE" or not text.strip() or text.strip().lower() in ("help", "/help", "допомога", "?", "меню", "menu", "/menu", "start", "/start"):
         log.info(f"home user={email} event={etype}")
-        return JSONResponse(ui.home(email, pa))
+        return JSONResponse(ui.home(email, pa, settings=is_dm(event)))
     if MEMO_RE.match(text):
         return JSONResponse({"text": ui.memo(pa)})
+    if text.strip().lower() in ("налаштування", "settings", "/settings"):
+        if not is_dm(event):
+            return JSONResponse({"text": "Налаштування — лише в особистому чаті з ботом."})
+        return JSONResponse(await asyncio.to_thread(settings_body, cfg))
     if not rate_ok(cfg, email):
         return JSONResponse({"text": "⏳ Забагато запитів — спробуйте за хвилину."})
     cmd = netdiag_pa.parse_command(text)
@@ -694,6 +724,58 @@ async def in_thread(cfg: dict, event: dict, resp: dict) -> dict:
     return resp
 
 
+# ============================================================================ роль «користувач» (E1)
+# Default-deny: користувачу доступні ЛИШЕ кнопки з цього списку. Усе інше (діагностика будь-якої IP, Palo Alto,
+# аналітика, журнал, налаштування) — відмова ще до будь-якої роботи. Новий обробник для користувача = додати сюди.
+USER_FNS = frozenset({"show_home"})
+SETTINGS_FNS = frozenset({"set_show", "dlg_admin_groups", "submit_admin_groups", "set_ss"})
+USER_DENY = "Ця дія доступна лише адміністраторам мережі."
+
+
+async def user_event(cfg: dict, event: dict, email: str, note: str = "") -> dict:
+    etype = event.get("type")
+    if etype == "CARD_CLICKED":
+        fn, _ = _click_params(event)
+        if fn not in USER_FNS:
+            log.info(f"user-deny user={email} fn={fn or '-'}")
+            if event.get("isDialogEvent"):
+                return ui.dialog_error(USER_DENY)
+            return {"actionResponse": {"type": "NEW_MESSAGE"}, "text": "⛔ " + USER_DENY}
+        return await in_thread(cfg, event, {"actionResponse": {"type": "NEW_MESSAGE"}, **ui.user_home(note)})
+    log.info(f"user-home user={email} event={etype}")
+    return ui.user_home(note)
+
+
+def settings_body(cfg: dict) -> dict:
+    return ui.settings_card(roles.admin_groups(cfg), roles.breakglass_group(cfg),
+                            bool(cfg.get("netdiag_selfservice_enabled")),
+                            bool(roles.get_setting(cfg, "selfservice_enabled")), roles.settings_log(cfg))
+
+
+async def settings_click(cfg: dict, event: dict, fn: str, prm: dict, email: str) -> dict:
+    new = {"actionResponse": {"type": "NEW_MESSAGE"}}
+    if fn == "set_show":
+        return {**new, **await asyncio.to_thread(settings_body, cfg)}
+    if fn == "dlg_admin_groups":
+        return ui.dlg_admin_groups(roles.admin_groups(cfg), roles.breakglass_group(cfg))
+    if fn == "set_ss":
+        v = prm.get("v") == "1"
+        await asyncio.to_thread(roles.set_setting, cfg, "selfservice_enabled", v, email)
+        log.info(f"settings user={email} selfservice_enabled={v}")
+        return {"actionResponse": {"type": "UPDATE_MESSAGE"}, **await asyncio.to_thread(settings_body, cfg)}
+    # submit_admin_groups
+    groups, err = roles.parse_groups(cfg, ui.form_text(event, "groups", 2000))
+    if groups is None:
+        return ui.dialog_error(err)
+    for g in groups:
+        if not await asyncio.to_thread(group_exists, cfg, g):
+            return ui.dialog_error(f"Групу {g} не знайдено в Google Workspace (або немає доступу до неї).")
+    await asyncio.to_thread(roles.set_setting, cfg, "admin_groups", groups, email)
+    log.info(f"settings user={email} admin_groups={groups}")
+    return {"actionResponse": {"type": "DIALOG", "dialogAction": {"actionStatus": {
+        "statusCode": "OK", "userFacingMessage": f"Збережено: {len(groups)} додаткових груп адмінів."}}}}
+
+
 async def card_clicked(cfg: dict, event: dict, email: str) -> dict:
     fn, prm = _click_params(event)
     aid = secrets.token_hex(3)  # ID дії: ключ треду + мітка в журналі
@@ -722,7 +804,14 @@ async def card_clicked(cfg: dict, event: dict, email: str) -> dict:
             return {**new, "text": "⛔ Дії на Palo Alto вам не дозволені."}
         return {**new, **await asyncio.to_thread(netdiag_pa.blocks_card, cfg)}
     if fn == "show_home":
-        return {**new, **ui.home(email, pa)}
+        return {**new, **ui.home(email, pa, settings=is_dm(event))}
+
+    # --- налаштування (лише адмін і лише в особистому чаті)
+    if fn in SETTINGS_FNS:
+        if not is_dm(event):
+            msg = "Налаштування — лише в особистому чаті з ботом."
+            return ui.dialog_error(msg) if event.get("isDialogEvent") else {**new, "text": "⛔ " + msg}
+        return await settings_click(cfg, event, fn, prm, email)
 
     # --- діагностика (діалог або кнопка «ще раз»)
     if fn in ("submit_diag", "run_diag"):
