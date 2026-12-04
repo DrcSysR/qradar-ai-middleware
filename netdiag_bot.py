@@ -697,7 +697,7 @@ async def chat(request: Request):
     text = ((event.get("message") or {}).get("argumentText") or (event.get("message") or {}).get("text") or "")[:500]
     pa = await asyncio.to_thread(pa_allowed, cfg, email)
     if etype == "ADDED_TO_SPACE" or not text.strip() or text.strip().lower() in ("help", "/help", "допомога", "?", "меню", "menu", "/menu", "start", "/start"):
-        log.info(f"home user={email} event={etype}")
+        log.info(f"home user={email} event={etype} dm={is_dm(event)}")
         return JSONResponse(ui.home(email, pa, settings=is_dm(event)))
     if MEMO_RE.match(text):
         return JSONResponse({"text": ui.memo(pa)})
@@ -727,9 +727,9 @@ async def chat(request: Request):
             return JSONResponse({"text": f"⚠️ {err}\n\n{netdiag_pa.HELP_PA}"})
         return JSONResponse(await asyncio.to_thread(netdiag_pa.confirm_card, cfg, p))
     target = netdiag.parse_ip(text, cfg) or netdiag.parse_mac(text)
-    log.info(f"query user={email} target={target or '-'}")
+    log.info(f"query user={email} target={target or '-'} dm={is_dm(event)}")
     if not target:
-        return JSONResponse(ui.home(email, pa))
+        return JSONResponse(ui.home(email, pa, settings=is_dm(event)))
     return JSONResponse(await diag_body(cfg, text, pa))
 
 

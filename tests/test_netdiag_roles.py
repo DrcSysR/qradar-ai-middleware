@@ -147,3 +147,17 @@ def test_submit_admin_groups_requires_existing_group(cfg, monkeypatch):
     ev["common"]["formInputs"] = {"groups": {"stringInputs": {"value": ["it@modern-expo.com"]}}}
     r = asyncio.run(nb.card_clicked(cfg, ev, ADMIN))
     assert roles.get_setting(cfg, "admin_groups") == ["it@modern-expo.com"]
+
+
+def test_admin_any_text_in_dm_shows_settings_and_ident(cfg, monkeypatch):
+    class Req:
+        client = type("C", (), {"host": "127.0.0.1"})()
+        headers = {"authorization": "Bearer t"}
+
+        async def json(self):
+            return {"type": "MESSAGE", "user": {"type": "HUMAN", "email": ADMIN},
+                    "space": {"name": "spaces/AAA", "spaceType": "DIRECT_MESSAGE"}, "message": {"text": "привіт"}}
+    monkeypatch.setattr(nb, "verify_chat_token", lambda t, a: True)
+    monkeypatch.setattr(nb, "pa_allowed", lambda c, e: True)
+    body = asyncio.run(nb.chat(Req())).body.decode()
+    assert "set_show" in body and "ss_ident" in body
