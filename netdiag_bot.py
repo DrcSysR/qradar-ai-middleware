@@ -34,13 +34,14 @@ from logging.handlers import RotatingFileHandler
 
 import httpx
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 
 import netdiag
 import netdiag_ai
 import netdiag_oui
 import netdiag_pa
 import netdiag_roles as roles
+import netdiag_selfservice as ss
 import netdiag_wired
 import netdiag_ui as ui
 import tracker
@@ -71,6 +72,7 @@ BOT_DEFAULTS = {
     "netdiag_dhcp_hours": 24,
     "netdiag_reply_budget_seconds": 26,
     "netdiag_selfservice_enabled": False,
+    "netdiag_selfservice_base_url": "https://netdiag.modern-expo.ua",
 }
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
@@ -574,6 +576,81 @@ async def healthz():
     return {"ok": True}
 
 
+# ============================================================================ самообслуговування: /i/<token> (E2)
+SS_CSP = "default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-{n}'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
+
+
+def _ss_html(html: str, status: int = 200, nonce: str = "x") -> HTMLResponse:
+    return HTMLResponse(html, status_code=status, headers={
+        "Content-Security-Policy": SS_CSP.format(n=nonce), "Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
+        "X-Frame-Options": "DENY", "X-Content-Type-Options": "nosniff"})
+
+
+def _ss_client_ip(cfg: dict, request: Request) -> str | None:
+    """IP клієнта — лише з X-Real-IP, і лише якщо запит прийшов від довіреного проксі (nginx2). Прямий запит у
+    172.17.61.225:5010 з LAN (ядро його не фільтрує) підробленим заголовком нічого не дасть: peer не nginx2 -> None."""
+    peer = request.client.host if request.client else ""
+    if peer not in set(cfg.get("netdiag_trusted_proxies")):
+        return None
+    ip = (request.headers.get("x-real-ip") or "").strip()
+    try:
+        import ipaddress
+        return str(ipaddress.IPv4Address(ip))
+    except ValueError:
+        return None
+
+
+SS_BAD_LINK = ss.page("Посилання недійсне", "Посилання застаріло (діє 5 хв) або вже використане. Натисніть кнопку в боті ще раз.")
+
+
+@app.get("/i/{token}")
+async def ss_get(token: str, request: Request):
+    cfg = conf()
+    if _ss_client_ip(cfg, request) is None:
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    if not ss.TOKEN_RE.match(token) or not await asyncio.to_thread(ss.peek, cfg, token):
+        return _ss_html(SS_BAD_LINK, 410)
+    nonce = secrets.token_urlsafe(12)
+    return _ss_html(ss.page("Визначення пристрою", "Зачекайте секунду…", form_token=token, nonce=nonce), nonce=nonce)
+
+
+@app.post("/i/{token}")
+async def ss_post(token: str, request: Request):
+    cfg = conf()
+    ip = _ss_client_ip(cfg, request)
+    if ip is None:
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    if not ss.TOKEN_RE.match(token):
+        return _ss_html(SS_BAD_LINK, 410)
+    t = await asyncio.to_thread(ss.redeem, cfg, token, ip)
+    if not t:
+        return _ss_html(SS_BAD_LINK, 410)
+    email = t["email"]
+    role = await asyncio.to_thread(user_role, cfg, email)       # ще раз: самообслуговування могли вимкнути
+    if role is None:
+        await asyncio.to_thread(ss.log_event, cfg, email, "ident", ip, "-", "no_role")
+        log.info(f"ss-redeem user={email} ip={ip} result=no_role")
+        return _ss_html(ss.page("Недоступно", "Самообслуговування зараз вимкнене."), 403)
+    kind = await asyncio.to_thread(ss.classify, cfg, ip)
+    ok = kind in (ss.INTERNAL, ss.VPN)
+    if ok:
+        await asyncio.to_thread(ss.remember, cfg, email, ip, kind)
+    await asyncio.to_thread(ss.log_event, cfg, email, "ident", ip, kind, "ok" if ok else "refused")
+    log.info(f"ss-redeem user={email} ip={ip} kind={kind}")
+    e = netdiag._e
+    if ok:
+        msg = f"✅ Пристрій визначено: <b>{e(ip)}</b> — {ss.KIND_TEXT[kind]}."
+        html = ss.page("Готово", f"Ваш пристрій: <b>{e(ip)}</b> ({ss.KIND_TEXT[kind]}). Результат — у чаті з ботом, цю сторінку можна закрити.")
+    else:
+        msg = (f"⛔ Адреса {e(ip)} — {ss.KIND_TEXT[kind]}. Звідси самообслуговування недоступне: відкрийте посилання з "
+               "робочого компʼютера в офісі або з підключеним VPN.")
+        html = ss.page("Недоступно з цього пристрою", msg)
+    if t.get("space"):
+        spawn(asyncio.to_thread(chat_post, cfg, t["space"], {"text": msg.replace("<b>", "*").replace("</b>", "*")},
+                                t.get("thread") or ""))
+    return _ss_html(html, 200 if ok else 403)
+
+
 @app.post("/chat")
 async def chat(request: Request):
     cfg = conf()
@@ -727,8 +804,8 @@ async def in_thread(cfg: dict, event: dict, resp: dict) -> dict:
 # ============================================================================ роль «користувач» (E1)
 # Default-deny: користувачу доступні ЛИШЕ кнопки з цього списку. Усе інше (діагностика будь-якої IP, Palo Alto,
 # аналітика, журнал, налаштування) — відмова ще до будь-якої роботи. Новий обробник для користувача = додати сюди.
-USER_FNS = frozenset({"show_home"})
-SETTINGS_FNS = frozenset({"set_show", "dlg_admin_groups", "submit_admin_groups", "set_ss"})
+USER_FNS = frozenset({"show_home", "ss_ident"})
+SETTINGS_FNS = frozenset({"set_show", "dlg_admin_groups", "submit_admin_groups", "set_ss", "dlg_nets", "submit_nets"})
 USER_DENY = "Ця дія доступна лише адміністраторам мережі."
 
 
@@ -741,6 +818,8 @@ async def user_event(cfg: dict, event: dict, email: str, note: str = "") -> dict
             if event.get("isDialogEvent"):
                 return ui.dialog_error(USER_DENY)
             return {"actionResponse": {"type": "NEW_MESSAGE"}, "text": "⛔ " + USER_DENY}
+        if fn == "ss_ident":
+            return await in_thread(cfg, event, await ss_ident_click(cfg, event, email))
         return await in_thread(cfg, event, {"actionResponse": {"type": "NEW_MESSAGE"}, **ui.user_home(note)})
     log.info(f"user-home user={email} event={etype}")
     return ui.user_home(note)
@@ -749,7 +828,24 @@ async def user_event(cfg: dict, event: dict, email: str, note: str = "") -> dict
 def settings_body(cfg: dict) -> dict:
     return ui.settings_card(roles.admin_groups(cfg), roles.breakglass_group(cfg),
                             bool(cfg.get("netdiag_selfservice_enabled")),
-                            bool(roles.get_setting(cfg, "selfservice_enabled")), roles.settings_log(cfg))
+                            bool(roles.get_setting(cfg, "selfservice_enabled")), roles.settings_log(cfg),
+                            {k: roles.get_setting(cfg, k) for k in roles.NET_LISTS}, roles.NET_LIST_TITLES)
+
+
+async def ss_ident_click(cfg: dict, event: dict, email: str) -> dict:
+    """Кнопка «Визначити мій пристрій»: одноразове посилання в тред. Сама нічого не перевіряє — лише видає токен."""
+    new = {"actionResponse": {"type": "NEW_MESSAGE"}}
+    if not is_dm(event):   # посилання в груповому просторі могли б відкрити інші люди від імені того, хто натиснув
+        return {**new, "text": "Визначення пристрою — лише в особистому чаті з ботом."}
+    space = (event.get("space") or {}).get("name", "")
+    thread = ((event.get("message") or {}).get("thread") or {}).get("name", "")
+    tok, wait = await asyncio.to_thread(ss.mint, cfg, email, "ident", space if SPACE_RE.match(space) else "",
+                                        thread if THREAD_RE.match(thread) else "")
+    if not tok:
+        return {**new, "text": f"⏳ Посилання вже видано — нове можна отримати через {wait} с."}
+    log.info(f"ss-mint user={email} action=ident")
+    url = cfg.get("netdiag_selfservice_base_url").rstrip("/") + "/i/" + tok
+    return {**new, **ui.ss_link_card(url, ss.TOKEN_TTL // 60)}
 
 
 async def settings_click(cfg: dict, event: dict, fn: str, prm: dict, email: str) -> dict:
@@ -758,6 +854,22 @@ async def settings_click(cfg: dict, event: dict, fn: str, prm: dict, email: str)
         return {**new, **await asyncio.to_thread(settings_body, cfg)}
     if fn == "dlg_admin_groups":
         return ui.dlg_admin_groups(roles.admin_groups(cfg), roles.breakglass_group(cfg))
+    if fn == "dlg_nets":
+        k = prm.get("k", "")
+        if k not in roles.NET_LISTS:
+            return {**new, "text": "⚠️ Невідомий список."}
+        return ui.dlg_nets(k, roles.NET_LIST_TITLES[k], roles.get_setting(cfg, k))
+    if fn == "submit_nets":
+        k = prm.get("k", "")
+        if k not in roles.NET_LISTS:
+            return ui.dialog_error("Невідомий список.")
+        nets, err = roles.parse_nets(ui.form_text(event, "nets", 3000))
+        if nets is None:
+            return ui.dialog_error(err)
+        await asyncio.to_thread(roles.set_setting, cfg, k, nets, email)
+        log.info(f"settings user={email} {k}={len(nets)} nets")
+        return {"actionResponse": {"type": "DIALOG", "dialogAction": {"actionStatus": {
+            "statusCode": "OK", "userFacingMessage": f"Збережено: {len(nets)} мереж."}}}}
     if fn == "set_ss":
         v = prm.get("v") == "1"
         await asyncio.to_thread(roles.set_setting, cfg, "selfservice_enabled", v, email)
@@ -805,6 +917,8 @@ async def card_clicked(cfg: dict, event: dict, email: str) -> dict:
         return {**new, **await asyncio.to_thread(netdiag_pa.blocks_card, cfg)}
     if fn == "show_home":
         return {**new, **ui.home(email, pa, settings=is_dm(event))}
+    if fn == "ss_ident":
+        return await ss_ident_click(cfg, event, email)
 
     # --- налаштування (лише адмін і лише в особистому чаті)
     if fn in SETTINGS_FNS:

@@ -1,6 +1,6 @@
 # 2026-12-04 — netdiag: ролі користувач/адмін (самообслуговування, етап E1)
 
-**Статус:** код у гілці `netdiag-selfservice-e1`, у `main` не злито, на mdlwr01 не розгорнуто.
+**Статус:** розгорнуто 2026-12-04 08:39 (autoupdate, 81f403b); `netdiag_selfservice_enabled` = false.
 План: `gcp/netdiag-bot/docs/plans/2026-12-03-self-service.md` (етап E1).
 
 ## Що змінено

@@ -34,7 +34,23 @@ CREATE TABLE IF NOT EXISTS settings_log (ts INTEGER, user TEXT, k TEXT, old TEXT
 SETTING_DEFAULTS = {
     "admin_groups": [],
     "selfservice_enabled": True,
+    # Мережі самообслуговування (E2; підтверджено користувачем 2026-12-04, далі веде адмін у картці «Налаштування»).
+    "corp_internal_nets": ["172.17.104.0/22", "172.17.96.0/21", "172.17.111.0/24", "172.17.30.0/24", "172.17.24.0/24",
+                           "172.17.40.0/22", "172.17.64.0/24", "172.17.20.0/22", "192.168.48.0/21"],
+    "vpn_pools": ["172.20.22.0/24", "172.20.23.0/24", "172.20.24.0/24", "172.20.27.0/24"],
+    "user_denied_nets": ["172.17.6.0/24", "172.17.61.0/24", "172.17.62.0/24", "172.17.65.0/24", "172.17.160.0/21",
+                         "172.18.48.0/21", "172.18.12.0/24"],
+    "corp_external_nets": ["188.163.216.96/28", "212.1.102.28/30", "212.1.102.136/29", "82.207.23.25/32",
+                           "185.59.227.216/29"],
 }
+NET_LISTS = ("corp_internal_nets", "vpn_pools", "user_denied_nets", "corp_external_nets")
+NET_LIST_TITLES = {
+    "corp_internal_nets": "Внутрішні мережі (самообслуговування дозволене)",
+    "vpn_pools": "Пули VPN (GlobalProtect, IKEv2)",
+    "user_denied_nets": "Винятки (заборонені для користувачів)",
+    "corp_external_nets": "Наші зовнішні адреси",
+}
+MAX_NETS = 64
 
 
 def _db(cfg: dict):
@@ -55,6 +71,38 @@ def get_setting(cfg: dict, key: str):
         return json.loads(row["v"]) if row else SETTING_DEFAULTS[key]
     except Exception:
         return SETTING_DEFAULTS[key]
+
+
+def get_setting_strict(cfg: dict, key: str):
+    """Як get_setting, але помилка БД = виняток (для рішень про доступ: збій читання не має повертати типові списки)."""
+    if key not in SETTING_DEFAULTS:
+        raise KeyError(key)
+    con = _db(cfg)
+    try:
+        row = con.execute("SELECT v FROM settings WHERE k = ?", (key,)).fetchone()
+    finally:
+        con.close()
+    return json.loads(row["v"]) if row else SETTING_DEFAULTS[key]
+
+
+def parse_nets(text: str) -> tuple[list[str] | None, str]:
+    """Список мереж IPv4 з поля діалогу (через пробіл/кому/новий рядок) -> (["a.b.c.d/n", ...], "") або (None, помилка)."""
+    import ipaddress
+    out = []
+    for t in re.split(r"[\s,;]+", (text or "").strip()):
+        if not t:
+            continue
+        try:
+            n = ipaddress.IPv4Network(t, strict=False)
+        except ValueError:
+            return None, f"Некоректна мережа: {t[:40]}"
+        if n.prefixlen < 8:
+            return None, f"Занадто широка мережа: {n}"
+        if str(n) not in out:
+            out.append(str(n))
+    if len(out) > MAX_NETS:
+        return None, f"Не більше {MAX_NETS} мереж у списку."
+    return out, ""
 
 
 def set_setting(cfg: dict, key: str, value, user: str) -> None:

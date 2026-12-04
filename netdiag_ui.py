@@ -69,7 +69,8 @@ def home(email: str, pa: bool, settings: bool = False) -> dict:
                     button("Заблоковані ботом", "pa_list", icon="list"),
                     button("Журнал дій", "pa_log", icon="history")]
     if settings:
-        buttons.append(button("Налаштування", "set_show", icon="settings"))
+        buttons += [button("Налаштування", "set_show", icon="settings"),
+                    button("Визначити мій пристрій", "ss_ident", icon="devices")]
     widgets = [
         {"textParagraph": {"text": "Оберіть дію кнопкою або напишіть команду. Просто IP у чат — одразу діагностика."}},
         {"buttonList": {"buttons": buttons}},
@@ -86,13 +87,15 @@ def home(email: str, pa: bool, settings: bool = False) -> dict:
 
 
 # ============================================================================ самообслуговування (E1)
-USER_HOME_TEXT = ("Тут з'являться дії самообслуговування: перевірка вашого підключення, якість з'єднання, "
-                  "інтернет на годину для вашого пристрою і звернення до IT. Зараз вони ще в розробці.")
+USER_HOME_TEXT = ("Самообслуговування мережі. Спершу бот має визначити ваш пристрій: натисніть кнопку і відкрийте "
+                  "посилання <b>на тому пристрої</b>, з яким проблема. Перевірка підключення, якість з'єднання, "
+                  "інтернет на годину і звернення до IT зʼявляться згодом.")
 
 
 def user_home(note: str = "") -> dict:
-    """Картка звичайного користувача. На етапі E1 — заглушка без жодних дій."""
-    widgets = [{"textParagraph": {"text": USER_HOME_TEXT}}]
+    """Картка звичайного користувача. E2: лише «Визначити мій пристрій»."""
+    widgets = [{"textParagraph": {"text": USER_HOME_TEXT}},
+               {"buttonList": {"buttons": [button("Визначити мій пристрій", "ss_ident", icon="devices", filled=True)]}}]
     if note:
         widgets.append({"textParagraph": {"text": netdiag._c(note, netdiag.GREY)}})
     return {"fallbackText": "Самообслуговування мережі",
@@ -103,7 +106,17 @@ def user_home(note: str = "") -> dict:
                 "sections": [{"widgets": widgets}]}}]}
 
 
-def settings_card(groups: list[str], breakglass: str, ss_cfg: bool, ss_db: bool, log_rows: list) -> dict:
+def ss_link_card(url: str, ttl_min: int) -> dict:
+    return {"fallbackText": "Посилання для визначення пристрою",
+            "cardsV2": [{"cardId": "ss_link", "card": {"sections": [{"widgets": [
+                {"textParagraph": {"text": f"Відкрийте посилання <b>на тому пристрої</b>, з яким проблема (діє {ttl_min} хв, "
+                                           "один раз). Результат прийде сюди."}},
+                {"buttonList": {"buttons": [{"text": "Визначити цей пристрій", "icon": _icon("open_in_new"),
+                                             "type": "FILLED", "onClick": {"openLink": {"url": url}}}]}}]}]}}]}
+
+
+def settings_card(groups: list[str], breakglass: str, ss_cfg: bool, ss_db: bool, log_rows: list,
+                  nets: dict | None = None, titles: dict | None = None) -> dict:
     gl = "\n".join(f"• {netdiag._e(g)}" + (" <i>(з конфігу, завжди)</i>" if g == breakglass else "") for g in groups) \
         or "—"
     if not ss_cfg:
@@ -119,6 +132,10 @@ def settings_card(groups: list[str], breakglass: str, ss_cfg: bool, ss_db: bool,
                    {"v": "0" if ss_db else "1"}, icon="toggle_on" if ss_db else "toggle_off"),
             button("Меню", "show_home", icon="menu")]}},
     ]
+    for key, lst in (nets or {}).items():
+        widgets.append({"decoratedText": {"topLabel": (titles or {}).get(key, key),
+                                          "text": ", ".join(netdiag._e(n) for n in lst) or "—", "wrapText": True,
+                                          "button": button("Змінити", "dlg_nets", {"k": key}, dialog=True)}})
     if log_rows:
         lines = []
         for r in log_rows[:8]:
@@ -138,6 +155,12 @@ def dlg_admin_groups(groups: list[str], breakglass: str) -> dict:
          {"textInput": {"name": "groups", "label": "Додаткові групи адмінів", "type": "MULTIPLE_LINE",
                         "value": "\n".join(extra)}}]
     return _dialog("Групи адмінів", w, "submit_admin_groups", "Зберегти")
+
+
+def dlg_nets(key: str, title: str, nets: list[str]) -> dict:
+    w = [{"textParagraph": {"text": "Мережі IPv4 у форматі a.b.c.d/n, по одній на рядок. Зміна діє одразу і пишеться в журнал."}},
+         {"textInput": {"name": "nets", "label": title, "type": "MULTIPLE_LINE", "value": "\n".join(nets)}}]
+    return _dialog(title, w, "submit_nets", "Зберегти", {"k": key})
 
 
 def result_actions(ip: str | None, pa: bool, ai: dict | None = None) -> dict:

@@ -332,6 +332,8 @@ SCHEMA = {
     # Самообслуговування (E1, 2026-12-04): роль «користувач» для всього домену. Рівень розгортання; оперативний
     # вимикач і групи адмінів — у налаштуваннях у БД (картка «Налаштування»). false = поведінка як до E1.
     "netdiag_selfservice_enabled":        (bool, False),
+    # Базова адреса посилань самообслуговування (/i/<token>); зсередини DNS веде на nginx2 (R14).
+    "netdiag_selfservice_base_url":       (str,  "https://netdiag.modern-expo.ua"),
     # Розширена аналітика Wi-Fi (netdiag_ai.py, 2026-11-13): факти за годину по MAC → LLM через власну чергу
     # ai_jobs у netdiag.db. Провайдер vertex (типово; знеособлені факти) або openai = llm01 (тоді hold:chat).
     "netdiag_ai_minutes":                 (int,  60),
