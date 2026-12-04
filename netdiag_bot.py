@@ -949,7 +949,7 @@ async def notify_diag(cfg: dict, url: str, email: str, ip: str) -> None:
     try:
         async with _user_diag_sem:
             res = await asyncio.wait_for(asyncio.to_thread(netdiag.diagnose_fast, cfg, ip), timeout=25)
-        txt = netdiag.render_fast(res)
+        txt = netdiag.render_fast(res).replace(" Перевіряю DHCP у QRadar…", "")   # no async DHCP step on this path
     except Exception as e:
         log.error(f"ss-notify diag user={email} ip={ip} failed: {type(e).__name__}")
         txt = f"⚠️ Діагностика `{ip}` не вдалася ({type(e).__name__})."

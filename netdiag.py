@@ -889,13 +889,54 @@ def hhmm(ts: int) -> str:
     return time.strftime("%H:%M", time.localtime(ts))
 
 
+def vpn_pool_ip(cfg: dict, ip: str | None) -> bool:
+    """IP from a VPN pool (GlobalProtect/IKEv2, setting `vpn_pools`): routed by pa-vm, never in core ARP / switches."""
+    if not ip:
+        return False
+    try:
+        import netdiag_roles   # lazy: netdiag_roles imports netdiag
+        a = ipaddress.IPv4Address(ip)
+        return any(a in ipaddress.ip_network(n, strict=False) for n in netdiag_roles.get_setting(cfg, "vpn_pools") or [])
+    except Exception:
+        return False
+
+
+def vm_mac(cfg: dict, mac: str) -> dict | None:
+    """Virtual machine NIC by a vendor-assigned (globally administered) OUI: VMware, Hyper-V, Proxmox, VirtualBox...
+    Locally administered MACs are never treated as VMs: phones/laptops generate them for Wi-Fi privacy
+    (random MAC), so a 02:42.. / 52:54:00.. prefix proves nothing."""
+    try:
+        import netdiag_oui    # lazy: netdiag_oui imports netdiag
+        v = netdiag_oui.vendor(cfg, mac)
+    except Exception:
+        return None
+    if v.get("local") or v.get("kind") != "vm":
+        return None
+    return v
+
+
+def mac_is_local(mac: str) -> bool:
+    h = re.sub(r"[^0-9a-f]", "", (mac or "").lower())
+    return len(h) == 12 and bool(int(h[:2], 16) & 2)
+
+
 def diagnose_fast(cfg: dict, query: str) -> dict:
     """Синхронна частина (SNMP + знімки): ~1–5 с. Повертає структуру для рендера."""
     ip = parse_ip(query, cfg)
     mac = parse_mac(query)
+    if not ip and not mac:
+        # VPN pools (e.g. IKEv2 172.20.27/24) may be outside netdiag_allowed_networks: still answer "this is VPN"
+        m = re.search(r"(?<![\d.])(\d{1,3}(?:\.\d{1,3}){3})(?![\d.])", query or "")
+        if m and vpn_pool_ip(cfg, m.group(1)):
+            ip = m.group(1)
     res = {"query": query, "ip": ip, "mac": mac, "ts": int(time.time())}
     if not ip and not mac:
         res["error"] = "no_target"
+        return res
+    if ip and not mac and vpn_pool_ip(cfg, ip):
+        res["medium"] = "vpn"
+        res["verdict"] = ["🔒 Адреса з пулу VPN (GlobalProtect / IKEv2): трафік іде через pa-vm, тому діагностика "
+                          "комутатора і Wi-Fi не застосовується. Стан VPN-сесії бот поки не читає."]
         return res
     if ip and not mac:
         a = ip_to_mac(cfg, ip)
@@ -938,9 +979,19 @@ def diagnose_fast(cfg: dict, query: str) -> dict:
         res["verdict"] = [f"⚠️ Зараз пристрою на WLC немає; востаннє бачили о {hhmm(last['ts'])} на {last.get('ap_name')}."] + \
             wifi_verdict(None, summ)
         return res
+    # Wi-Fi is checked above first, so a random (private) Wi-Fi MAC never reaches this point.
+    vm = vm_mac(cfg, mac)
+    if vm:
+        res.update(medium="vm", vm=vm)
+        res["verdict"] = [f"🖥️ Віртуальна машина ({vm.get('vendor') or 'гіпервізор'}): порт комутатора за MAC не визначається — "
+                          "MAC видно на аплінках гіпервізора, а не на «своєму» порту. Пристрій у мережі (є запис ARP)."]
+        return res
     tr = wired_trace(cfg, mac, res.get("vlan"))
     res.update(medium="wired", wired=tr)
     v = []
+    if mac_is_local(mac):
+        v.append("ℹ️ MAC локально згенерований (випадкова «приватна адреса» або віртуальний адаптер): виробника не визначити, "
+                 "а місце в мережі може бути неточним.")
     e = tr.get("edge") or {}
     b = tr.get("behind") or {}
     if not tr.get("found"):
@@ -975,6 +1026,8 @@ def render_fast(res: dict) -> str:
     if res.get("mac"):
         head += f" · MAC `{res['mac']}`"
     lines = [head]
+    if res.get("medium") in ("vpn", "vm"):
+        return "\n".join(lines + list(res.get("verdict") or []))
     if not res.get("mac"):
         lines.append("❓ Для цього IP немає запису ARP на ядрі (MLNX01/02) — пристрій зараз не в мережі "
                      "або IP статичний і неактивний. Перевіряю DHCP у QRadar…")
@@ -1250,11 +1303,13 @@ def render_card(res: dict, nps: list[dict] | None, notes: list[str], nps_minutes
     """Відповідь бота як cardsV2 + fallbackText (сповіщення/старі клієнти)."""
     medium = res.get("medium")
     kind = {"wifi": "Wi-Fi", "wifi_gone": "Wi-Fi (відключився)", "wired": "кабель",
-            "wifi_unknown": "Wi-Fi (не асоціювався)"}.get(medium, "не знайдено")
+            "wifi_unknown": "Wi-Fi (не асоціювався)", "vpn": "VPN", "vm": "віртуальна машина"}.get(medium, "не знайдено")
     header = {"title": f"Діагностика {res.get('ip') or res.get('mac') or ''}",
               "subtitle": (f"MAC {res['mac']} · " if res.get("mac") else "") + kind}
     sections: list[dict] = []
-    if not res.get("mac"):
+    if medium in ("vpn", "vm"):
+        pass                     # everything is in the verdict section below
+    elif not res.get("mac"):
         sections.append({"header": "❓ Пристрій не знайдено", "widgets": [_para(_c(
             "Для цього IP немає ні запису ARP на ядрі (MLNX01/02), ні Wi-Fi-клієнта на WLC — пристрій зараз не в мережі, "
             "IP статичний і неактивний, або це дротовий пристрій у мережі, яку маршрутизує Palo Alto (гостьовий VLAN 500 / "
