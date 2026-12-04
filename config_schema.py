@@ -336,6 +336,10 @@ SCHEMA = {
     "netdiag_selfservice_base_url":       (str,  "https://netdiag.modern-expo.ua"),
     # «Повідомити IT» (R13): вебхук простору Chat (пілот — група GitLab, потім AIS). Секрет — лише config.json / Bitwarden.
     "netdiag_it_notify_webhook":          (str,  ""),
+    # E4a (R6): unblocking a home IP from outside. The page is a Cloud Run service (reachable from a blocked IP);
+    # it publishes {token, ip} to Pub/Sub and the bot pulls (outbound only). Empty = button hidden.
+    "netdiag_unblock_base_url":           (str,  ""),    # https://<service>.run.app
+    "netdiag_unblock_subscription":       (str,  ""),    # projects/<p>/subscriptions/<s>
     # Розширена аналітика Wi-Fi (netdiag_ai.py, 2026-11-13): факти за годину по MAC → LLM через власну чергу
     # ai_jobs у netdiag.db. Провайдер vertex (типово; знеособлені факти) або openai = llm01 (тоді hold:chat).
     "netdiag_ai_minutes":                 (int,  60),

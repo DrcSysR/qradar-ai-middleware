@@ -60,7 +60,7 @@ def memo(pa: bool) -> str:
 
 
 # ============================================================================ меню
-def home(email: str, pa: bool, settings: bool = False) -> dict:
+def home(email: str, pa: bool, settings: bool = False, unblock: bool = False) -> dict:
     buttons = [button("Діагностика IP", "dlg_diag", dialog=True, icon="search", filled=True)]
     if pa:
         buttons += [button("Інтернет (tmp-inet)", "dlg_inet", dialog=True, icon="public"),
@@ -71,6 +71,8 @@ def home(email: str, pa: bool, settings: bool = False) -> dict:
     if settings:
         buttons += [button("Налаштування", "set_show", icon="settings"),
                     button("Перевірити як користувач", "ss_check", icon="network_check")]
+        if unblock:
+            buttons.append(button("Розблокувати домашню IP (як користувач)", "ss_unblock", icon="lock_open"))
     widgets = [
         {"textParagraph": {"text": "Оберіть дію кнопкою або напишіть команду. Просто IP у чат — одразу діагностика."}},
         {"buttonList": {"buttons": buttons}},
@@ -91,11 +93,13 @@ USER_HOME_TEXT = ("Самообслуговування мережі. «Пере
                   "<b>на тому пристрої</b>, з яким проблема. Результат зʼявиться тут.")
 
 
-def user_home(note: str = "") -> dict:
-    """Картка звичайного користувача. E2: лише «Визначити мій пристрій»."""
-    widgets = [{"textParagraph": {"text": USER_HOME_TEXT}},
-               {"buttonList": {"buttons": [button("Перевірити моє підключення", "ss_check", icon="network_check", filled=True),
-                                           button("Повідомити IT", "dlg_notify", dialog=True, icon="support_agent")]}}]
+def user_home(note: str = "", unblock: bool = False) -> dict:
+    """Картка звичайного користувача."""
+    btns = [button("Перевірити моє підключення", "ss_check", icon="network_check", filled=True),
+            button("Повідомити IT", "dlg_notify", dialog=True, icon="support_agent")]
+    if unblock:
+        btns.append(button("Розблокувати домашню IP", "ss_unblock", icon="lock_open"))
+    widgets = [{"textParagraph": {"text": USER_HOME_TEXT}}, {"buttonList": {"buttons": btns}}]
     if note:
         widgets.append({"textParagraph": {"text": netdiag._c(note, netdiag.GREY)}})
     return {"fallbackText": "Самообслуговування мережі",
@@ -113,6 +117,16 @@ def ss_link_card(url: str, ttl_min: int) -> dict:
                                            "один раз). Результат прийде сюди."}},
                 {"buttonList": {"buttons": [{"text": "Визначити цей пристрій", "icon": _icon("open_in_new"),
                                              "type": "FILLED", "onClick": {"openLink": {"url": url}}}]}}]}]}}]}
+
+
+def ss_unblock_link_card(url: str, ttl_min: int) -> dict:
+    return {"fallbackText": "Посилання для розблокування домашньої IP",
+            "cardsV2": [{"cardId": "ss_unblock", "card": {"sections": [{"widgets": [
+                {"textParagraph": {"text": f"Відкрийте посилання <b>вдома, на тому пристрої, де не працює доступ</b> "
+                                           f"(без VPN; діє {ttl_min} хв, один раз). Результат прийде сюди."}},
+                {"buttonList": {"buttons": [{"text": "Розблокувати мою IP", "icon": _icon("open_in_new"),
+                                             "type": "FILLED", "onClick": {"openLink": {"url": url}}},
+                                            back_button()]}}]}]}}]}
 
 
 def check_card(code: str, medium: str, ip: str, kind_text: str, verdicts: dict) -> dict:

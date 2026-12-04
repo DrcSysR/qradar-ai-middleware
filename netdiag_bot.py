@@ -23,6 +23,9 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import calendar
+import ipaddress
 import json
 import logging
 import os
@@ -600,6 +603,7 @@ async def ai_worker() -> None:
 @app.on_event("startup")
 async def _start_ai_worker():
     spawn(ai_worker())
+    spawn(unblock_poller())
 
 
 # ============================================================================ HTTP
@@ -658,6 +662,11 @@ async def ss_post(token: str, request: Request):
     if not t:
         return _ss_html(SS_BAD_LINK, 410)
     email = t["email"]
+    if t.get("action") not in ("check", "ident"):
+        await asyncio.to_thread(ss.log_event, cfg, email, "ident", ip, "-", "wrong_action")
+        log.info(f"ss-redeem user={email} ip={ip} action={t.get('action')} result=wrong_action")
+        return _ss_html(ss.page("Не те посилання", "Це посилання — для розблокування домашньої IP: відкрийте його "
+                                "вдома, без VPN."), 403)
     role = await asyncio.to_thread(user_role, cfg, email)       # ще раз: самообслуговування могли вимкнути
     if role is None:
         await asyncio.to_thread(ss.log_event, cfg, email, "ident", ip, "-", "no_role")
@@ -745,7 +754,7 @@ async def chat(request: Request):
     pa = await asyncio.to_thread(pa_allowed, cfg, email)
     if etype == "ADDED_TO_SPACE" or not text.strip() or text.strip().lower() in ("help", "/help", "допомога", "?", "меню", "menu", "/menu", "start", "/start"):
         log.info(f"home user={email} event={etype} dm={is_dm(event)}")
-        return JSONResponse(ui.home(email, pa, settings=is_dm(event)))
+        return JSONResponse(ui.home(email, pa, settings=is_dm(event), unblock=unblock_on(cfg)))
     if MEMO_RE.match(text):
         return JSONResponse({"text": ui.memo(pa)})
     if text.strip().lower() in ("налаштування", "settings", "/settings"):
@@ -776,7 +785,7 @@ async def chat(request: Request):
     target = netdiag.parse_ip(text, cfg) or netdiag.parse_mac(text)
     log.info(f"query user={email} target={target or '-'} dm={is_dm(event)}")
     if not target:
-        return JSONResponse(ui.home(email, pa, settings=is_dm(event)))
+        return JSONResponse(ui.home(email, pa, settings=is_dm(event), unblock=unblock_on(cfg)))
     return JSONResponse(await diag_body(cfg, text, pa))
 
 
@@ -851,10 +860,10 @@ async def in_thread(cfg: dict, event: dict, resp: dict) -> dict:
 # ============================================================================ роль «користувач» (E1)
 # Default-deny: користувачу доступні ЛИШЕ кнопки з цього списку. Усе інше (діагностика будь-якої IP, Palo Alto,
 # аналітика, журнал, налаштування) — відмова ще до будь-якої роботи. Новий обробник для користувача = додати сюди.
-USER_FNS = frozenset({"show_home", "ss_check", "ss_ident", "dlg_notify", "submit_notify"})
+USER_FNS = frozenset({"show_home", "ss_check", "ss_ident", "dlg_notify", "submit_notify", "ss_unblock"})
 SETTINGS_FNS = frozenset({"set_show", "dlg_admin_groups", "submit_admin_groups", "set_ss", "dlg_nets", "submit_nets",
                           "dlg_cooldowns", "submit_cooldowns"})
-SS_FNS = frozenset({"ss_check", "ss_ident", "dlg_notify", "submit_notify"})
+SS_FNS = frozenset({"ss_check", "ss_ident", "dlg_notify", "submit_notify", "ss_unblock"})
 USER_DENY = "Ця дія доступна лише адміністраторам мережі."
 
 
@@ -869,9 +878,14 @@ async def user_event(cfg: dict, event: dict, email: str, note: str = "") -> dict
             return ui.as_screen({"actionResponse": {"type": "NEW_MESSAGE"}, "text": "⛔ " + USER_DENY})
         if fn in SS_FNS:
             return ui.as_screen(await ss_click(cfg, event, fn, email, admin=False))
-        return ui.as_screen({"actionResponse": {"type": "UPDATE_MESSAGE"}, **ui.user_home(note)})
+        return ui.as_screen({"actionResponse": {"type": "UPDATE_MESSAGE"}, **ui.user_home(note, unblock_on(cfg))})
     log.info(f"user-home user={email} event={etype}")
-    return ui.user_home(note)
+    return ui.user_home(note, unblock_on(cfg))
+
+
+def unblock_on(cfg: dict) -> bool:
+    return str(cfg.get("netdiag_unblock_base_url") or "").startswith("https://") and \
+        bool(cfg.get("netdiag_unblock_subscription"))
 
 
 def settings_body(cfg: dict) -> dict:
@@ -913,15 +927,22 @@ async def ss_click(cfg: dict, event: dict, fn: str, email: str, admin: bool) -> 
     # ss_check / ss_ident: одноразове посилання на картці (замінює її)
     if not is_dm(event):   # посилання в груповому просторі могли б відкрити інші люди від імені того, хто натиснув
         return {**new, "text": "Перевірка підключення — лише в особистому чаті з ботом."}
+    if fn == "ss_unblock" and not unblock_on(cfg):
+        return {**new, "text": "Розблокування домашньої IP ще не налаштовано."}
     why = await take(cfg, email, "link", admin)
     if why:
         return {**new, "text": why}
     space = (event.get("space") or {}).get("name", "")
     thread = ((event.get("message") or {}).get("thread") or {}).get("name", "")
-    tok, _ = await asyncio.to_thread(ss.mint, cfg, email, "check", space if SPACE_RE.match(space) else "",
+    action = "unblock" if fn == "ss_unblock" else "check"
+    tok, _ = await asyncio.to_thread(ss.mint, cfg, email, action, space if SPACE_RE.match(space) else "",
                                      thread if THREAD_RE.match(thread) else "",
                                      event_msg(event) if MSG_RE.match(event_msg(event)) else "")
-    log.info(f"ss-mint user={email} action=check")
+    log.info(f"ss-mint user={email} action={action}")
+    if action == "unblock":
+        # token in the URL fragment: never sent in GET, so it is not in Cloud Run request logs
+        url = cfg.get("netdiag_unblock_base_url").rstrip("/") + "/u#" + tok
+        return {**new, **ui.ss_unblock_link_card(url, ss.TOKEN_TTL // 60)}
     url = cfg.get("netdiag_selfservice_base_url").rstrip("/") + "/i/" + tok
     return {**new, **ui.ss_link_card(url, ss.TOKEN_TTL // 60)}
 
@@ -942,6 +963,142 @@ async def user_check(cfg: dict, t: dict, ip: str, kind: str) -> None:
     log.info(f"ss-check user={email} ip={ip} kind={kind} result={code} medium={med}")
     body = ui.check_card(code, med, ip, ss.KIND_TEXT[kind], ss.VERDICTS)
     await asyncio.to_thread(deliver, cfg, t.get("space") or "", t.get("thread") or "", t.get("msg") or "", body)
+
+
+UNBLOCK_TEXT = {
+    "corp": "Це адреса компанії — розблокування через бота для неї не виконується.",
+    "not_home": "Посилання треба відкрити з домашньої мережі (без VPN і не з робочої мережі) — "
+                "з того пристрою, у якого не працює доступ.",
+    "admin_block": "Цю IP заблоковано адміністратором — самостійно розблокувати не можна. Скористайтеся «Повідомити IT».",
+    "wrong_action": "Це посилання не для розблокування.",
+}
+
+
+def _admin_block(cfg: dict, ip: str) -> bool:
+    """Active block placed by an admin from the bot (pa_blocks): never lifted by self-service. DB error = treat as blocked."""
+    netdiag_pa._blocks_db(cfg, "SELECT 1")          # creates/migrates the table if needed
+    try:
+        con = netdiag.db(cfg)
+        try:
+            r = con.execute("SELECT 1 FROM pa_blocks WHERE ip=? AND active=1 AND (until IS NULL OR until > ?)",
+                            (ip, int(time.time()))).fetchone()
+        finally:
+            con.close()
+    except Exception as e:
+        log.error(f"ss-unblock pa_blocks check failed: {type(e).__name__}")
+        return True
+    return r is not None
+
+
+async def user_unblock(cfg: dict, token: str, ip: str) -> str:
+    """One message from the Cloud Run page: {token, ip as seen by Google}. Returns a result code (for tests/log)."""
+    try:
+        ip = str(ipaddress.IPv4Address(ip))
+    except ValueError:
+        log.info("ss-unblock bad ip in message")
+        return "bad_ip"
+    t = await asyncio.to_thread(ss.redeem, cfg, token, ip)
+    if not t:
+        log.info(f"ss-unblock ip={ip} result=bad_token")
+        return "bad_token"
+    email = t["email"]
+
+    async def reply(text: str) -> None:
+        if t.get("space") or t.get("msg"):
+            await asyncio.to_thread(deliver, cfg, t.get("space") or "", t.get("thread") or "", t.get("msg") or "",
+                                    ui.screen({"text": text}))
+
+    async def done(code: str, kind: str, text: str) -> str:
+        await asyncio.to_thread(ss.log_event, cfg, email, "unblock", ip, kind, code)
+        log.info(f"ss-unblock user={email} ip={ip} kind={kind} result={code}")
+        await reply(text)
+        return code
+
+    if t.get("action") != "unblock":
+        return await done("wrong_action", "-", "⛔ " + UNBLOCK_TEXT["wrong_action"])
+    role = await asyncio.to_thread(user_role, cfg, email)
+    if role is None:
+        return await done("no_role", "-", "⛔ Самообслуговування зараз вимкнене.")
+    kind = await asyncio.to_thread(ss.classify, cfg, ip)
+    e = netdiag._e
+    if kind == ss.CORP_EXTERNAL:
+        return await done("corp", kind, f"⛔ {e(ip)}: " + UNBLOCK_TEXT["corp"])
+    if kind != ss.EXTERNAL:
+        return await done("not_home", kind, f"⛔ {e(ip)}: " + UNBLOCK_TEXT["not_home"])
+    p, err = netdiag_pa.validate(cfg, "unblock", ip)
+    if not p:
+        return await done("invalid", kind, f"⛔ {e(err)}")
+    if await asyncio.to_thread(_admin_block, cfg, ip):
+        return await done("admin_block", kind, f"⛔ {e(ip)}: " + UNBLOCK_TEXT["admin_block"])
+    why = await take(cfg, email, "unblock", role == roles.ADMIN, extra=(f"ip:{ip}",))
+    if why:
+        return await done("cooldown", kind, why)
+    aid = secrets.token_hex(3)
+    ok, _text = await asyncio.to_thread(netdiag_pa.execute, cfg, p, email, aid)   # also notifies the admins' space
+    if ok:
+        return await done("ok", kind, f"✅ Блокування з <b>{e(ip)}</b> знято (якщо воно було). Доступ відновиться "
+                                      "за хвилину; якщо ні — «Повідомити IT».")
+    return await done("pa_error", kind, "⚠️ Не вдалося зняти блокування — спробуйте пізніше або «Повідомити IT».")
+
+
+PUBSUB_SCOPE = "https://www.googleapis.com/auth/pubsub"
+SUB_RE = re.compile(r"^projects/[a-z][a-z0-9-]{4,28}[a-z0-9]/subscriptions/[A-Za-z][A-Za-z0-9._~+%-]{2,254}$")
+_pubsub_session = None
+
+
+def _pubsub(cfg: dict):
+    global _pubsub_session
+    with _ci_lock:
+        if _pubsub_session is None:
+            from google.auth.transport.requests import AuthorizedSession
+            from google.oauth2 import service_account
+            creds = service_account.Credentials.from_service_account_file(cfg.get("netdiag_sa_key_file"), scopes=[PUBSUB_SCOPE])
+            _pubsub_session = AuthorizedSession(creds)
+        return _pubsub_session
+
+
+def pubsub_pull(cfg: dict, sub: str) -> list[dict]:
+    """Pull and ACK at once (at-most-once: a token is single-use anyway). Messages older than the token TTL are dropped."""
+    s = _pubsub(cfg)
+    r = s.post(f"https://pubsub.googleapis.com/v1/{sub}:pull", json={"maxMessages": 10}, timeout=40)
+    r.raise_for_status()
+    msgs = r.json().get("receivedMessages") or []
+    if msgs:
+        s.post(f"https://pubsub.googleapis.com/v1/{sub}:acknowledge",
+               json={"ackIds": [m["ackId"] for m in msgs]}, timeout=15).raise_for_status()
+    out = []
+    for m in msgs:
+        try:
+            msg = m["message"]
+            data = json.loads(base64.b64decode(msg.get("data") or b"").decode("utf-8"))
+            pt = msg.get("publishTime", "")
+            age = time.time() - calendar.timegm(time.strptime(pt[:19], "%Y-%m-%dT%H:%M:%S")) if pt else 0
+            if age > ss.TOKEN_TTL + 60:
+                log.info("ss-unblock dropped stale message")
+                continue
+            if isinstance(data, dict) and isinstance(data.get("t"), str) and isinstance(data.get("ip"), str):
+                out.append({"t": data["t"][:64], "ip": data["ip"][:64]})
+        except Exception as e:
+            log.warning(f"ss-unblock bad message: {type(e).__name__}")
+    return out
+
+
+async def unblock_poller() -> None:
+    while True:
+        cfg = conf()
+        sub = str(cfg.get("netdiag_unblock_subscription") or "")
+        if not SUB_RE.match(sub):
+            await asyncio.sleep(60)
+            continue
+        try:
+            items = await asyncio.to_thread(pubsub_pull, cfg, sub)
+            for it in items:
+                await user_unblock(cfg, it["t"], it["ip"])
+            if not items:
+                await asyncio.sleep(2)
+        except Exception as e:
+            log.error(f"ss-unblock poller: {type(e).__name__}")
+            await asyncio.sleep(30)
 
 
 async def notify_diag(cfg: dict, url: str, email: str, ip: str) -> None:
@@ -1087,7 +1244,7 @@ async def card_clicked(cfg: dict, event: dict, email: str) -> dict:
             return {**new, "text": "⛔ Дії на Palo Alto вам не дозволені."}
         return {**new, **await asyncio.to_thread(netdiag_pa.blocks_card, cfg)}
     if fn == "show_home":
-        return {**new, **ui.home(email, pa, settings=is_dm(event))}
+        return {**new, **ui.home(email, pa, settings=is_dm(event), unblock=unblock_on(cfg))}
     if fn in SS_FNS:
         return await ss_click(cfg, event, fn, email, admin=True)
 
