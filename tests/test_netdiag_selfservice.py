@@ -319,3 +319,59 @@ def test_ident_expires(cfg, monkeypatch):
     t0 = ss.time.time()
     monkeypatch.setattr(ss.time, "time", lambda: t0 + ss.IDENT_TTL + 5)
     assert ss.get_ident(cfg, USER) is None
+
+
+# ---- diagnostics: VPN pools and virtual machines (2026-12-04)
+import netdiag  # noqa: E402
+import netdiag_oui  # noqa: E402
+
+
+def _no_network(monkeypatch, wifi=None):
+    monkeypatch.setattr(netdiag, "wifi_by_ip", lambda c, ip: None)
+    monkeypatch.setattr(netdiag, "wifi_live", lambda c, m: wifi)
+    monkeypatch.setattr(netdiag, "wifi_history", lambda c, m, mins: [])
+    monkeypatch.setattr(netdiag_oui, "_ensure", lambda c: {})
+    traced = []
+    monkeypatch.setattr(netdiag, "wired_trace", lambda c, m, v: traced.append(m) or {"found": True, "edge": {
+        "switch": "SW", "ip": "172.17.6.1", "ifname": "0/9", "oper": "up", "speed": 1000, "pvid": 1}})
+    return traced
+
+
+@pytest.mark.parametrize("ip", ["172.20.22.33", "172.20.24.5", "172.20.27.9"])
+def test_diag_vpn_pool_no_arp_lookup(cfg, monkeypatch, ip):
+    _no_network(monkeypatch)
+    monkeypatch.setattr(netdiag, "ip_to_mac", _boom)
+    r = netdiag.diagnose_fast(cfg, ip)
+    assert r["medium"] == "vpn" and r["ip"] == ip
+    txt = netdiag.render_fast(r)
+    assert "VPN" in txt and "ARP" not in txt and "DHCP" not in txt
+    assert ss.simplify(r) == ("vpn", "VPN")
+    assert "VPN" in str(netdiag.render_card(r, None, [], 30))
+
+
+def test_diag_vmware_vm_skips_switch_trace(cfg, monkeypatch):
+    traced = _no_network(monkeypatch)
+    monkeypatch.setattr(netdiag, "ip_to_mac", lambda c, ip: {"mac": "00:50:56:ad:70:dd", "ifname": "vlan604"})
+    r = netdiag.diagnose_fast(cfg, "172.17.64.241")
+    assert r["medium"] == "vm" and traced == []
+    assert "Віртуальна машина" in netdiag.render_fast(r)
+    assert ss.simplify(r) == ("ok", "віртуальна машина")
+
+
+@pytest.mark.parametrize("mac", ["52:54:00:12:34:56", "02:42:ac:11:00:02", "da:a1:19:00:11:22"])
+def test_diag_random_mac_never_vm(cfg, monkeypatch, mac):
+    """Locally administered MAC = possibly Wi-Fi privacy address: never call it a VM, keep tracing, add a note."""
+    traced = _no_network(monkeypatch)
+    monkeypatch.setattr(netdiag, "ip_to_mac", lambda c, ip: {"mac": mac, "ifname": "vlan104"})
+    r = netdiag.diagnose_fast(cfg, "172.17.104.20")
+    assert r["medium"] == "wired" and traced == [mac]
+    assert any("локально згенерований" in v for v in r["verdict"])
+
+
+def test_diag_wifi_checked_before_vm(cfg, monkeypatch):
+    w = {"ap_name": "AP1", "ssid": "corp", "vlan": 104, "rssi": -55, "snr": 40, "pm_state": "RUN", "status": 4}
+    traced = _no_network(monkeypatch, wifi=w)
+    monkeypatch.setattr(netdiag, "wifi_verdict", lambda cur, summ: ["ok"])
+    monkeypatch.setattr(netdiag, "ip_to_mac", lambda c, ip: {"mac": "00:50:56:aa:bb:cc", "ifname": "vlan104"})
+    r = netdiag.diagnose_fast(cfg, "172.17.104.21")
+    assert r["medium"] == "wifi" and traced == []

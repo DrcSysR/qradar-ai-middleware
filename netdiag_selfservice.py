@@ -249,6 +249,10 @@ def simplify(res: dict) -> tuple[str, str]:
         if isinstance(rssi, int) and rssi <= -67:
             return "wifi_weak", "Wi-Fi"
         return "ok", "Wi-Fi"
+    if med == "vpn":
+        return "vpn", "VPN"
+    if med == "vm":
+        return "ok", "віртуальна машина"
     if med == "wifi_gone":
         return "wifi_unstable", "Wi-Fi"
     if med == "wifi_unknown":
