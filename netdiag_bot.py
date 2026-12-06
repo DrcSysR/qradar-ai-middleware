@@ -662,7 +662,7 @@ async def ss_post(token: str, request: Request):
     if not t:
         return _ss_html(SS_BAD_LINK, 410)
     email = t["email"]
-    if t.get("action") not in ("check", "ident"):
+    if t.get("action") not in ("check", "ident", "inet"):
         await asyncio.to_thread(ss.log_event, cfg, email, "ident", ip, "-", "wrong_action")
         log.info(f"ss-redeem user={email} ip={ip} action={t.get('action')} result=wrong_action")
         return _ss_html(ss.page("Не те посилання", "Це посилання — для розблокування домашньої IP: відкрийте його "
@@ -672,6 +672,8 @@ async def ss_post(token: str, request: Request):
         await asyncio.to_thread(ss.log_event, cfg, email, "ident", ip, "-", "no_role")
         log.info(f"ss-redeem user={email} ip={ip} result=no_role")
         return _ss_html(ss.page("Недоступно", "Самообслуговування зараз вимкнене."), 403)
+    if t.get("action") == "inet":
+        return await ss_inet_redeem(cfg, t, ip, role == roles.ADMIN)
     kind = await asyncio.to_thread(ss.classify, cfg, ip)
     ok = kind in (ss.INTERNAL, ss.VPN)
     if ok:
@@ -705,6 +707,20 @@ async def ss_post(token: str, request: Request):
         spawn(asyncio.to_thread(deliver, cfg, t.get("space") or "", t.get("thread") or "", t.get("msg") or "",
                                 ui.screen({"text": msg})))
     return _ss_html(html, 200 if ok else 403, nonce=nonce)
+
+
+async def ss_inet_redeem(cfg: dict, t: dict, ip: str, admin: bool) -> HTMLResponse:
+    """«Інтернет на годину» from the bot: the IP is the one that opened the link (R4), never typed."""
+    email = t["email"]
+    code, kind, text = await inet_core(cfg, email, ip, admin)
+    await asyncio.to_thread(ss.log_event, cfg, email, "inet", ip, kind, code)
+    log.info(f"ss-inet user={email} ip={ip} kind={kind} result={code}")
+    if t.get("space") or t.get("msg"):
+        spawn(asyncio.to_thread(deliver, cfg, t.get("space") or "", t.get("thread") or "", t.get("msg") or "",
+                                ui.screen({"text": text})))
+    nonce = secrets.token_urlsafe(12)
+    title = "Готово" if code == "ok" else "Не виконано"
+    return _ss_html(ss.page(title, text, nonce=nonce, close=True), 200 if code == "ok" else 403, nonce=nonce)
 
 
 @app.post("/chat")
@@ -860,10 +876,10 @@ async def in_thread(cfg: dict, event: dict, resp: dict) -> dict:
 # ============================================================================ роль «користувач» (E1)
 # Default-deny: користувачу доступні ЛИШЕ кнопки з цього списку. Усе інше (діагностика будь-якої IP, Palo Alto,
 # аналітика, журнал, налаштування) — відмова ще до будь-якої роботи. Новий обробник для користувача = додати сюди.
-USER_FNS = frozenset({"show_home", "ss_check", "ss_ident", "dlg_notify", "submit_notify", "ss_unblock"})
+USER_FNS = frozenset({"show_home", "ss_check", "ss_ident", "dlg_notify", "submit_notify", "ss_unblock", "ss_inet"})
 SETTINGS_FNS = frozenset({"set_show", "dlg_admin_groups", "submit_admin_groups", "set_ss", "dlg_nets", "submit_nets",
                           "dlg_cooldowns", "submit_cooldowns"})
-SS_FNS = frozenset({"ss_check", "ss_ident", "dlg_notify", "submit_notify", "ss_unblock"})
+SS_FNS = frozenset({"ss_check", "ss_ident", "dlg_notify", "submit_notify", "ss_unblock", "ss_inet"})
 USER_DENY = "Ця дія доступна лише адміністраторам мережі."
 
 
@@ -934,7 +950,7 @@ async def ss_click(cfg: dict, event: dict, fn: str, email: str, admin: bool) -> 
         return {**new, "text": why}
     space = (event.get("space") or {}).get("name", "")
     thread = ((event.get("message") or {}).get("thread") or {}).get("name", "")
-    action = "unblock" if fn == "ss_unblock" else "check"
+    action = {"ss_unblock": "unblock", "ss_inet": "inet"}.get(fn, "check")
     tok, _ = await asyncio.to_thread(ss.mint, cfg, email, action, space if SPACE_RE.match(space) else "",
                                      thread if THREAD_RE.match(thread) else "",
                                      event_msg(event) if MSG_RE.match(event_msg(event)) else "")
@@ -944,6 +960,8 @@ async def ss_click(cfg: dict, event: dict, fn: str, email: str, admin: bool) -> 
         url = cfg.get("netdiag_unblock_base_url").rstrip("/") + "/u#" + tok
         return {**new, **ui.ss_unblock_link_card(url, ss.TOKEN_TTL // 60)}
     url = cfg.get("netdiag_selfservice_base_url").rstrip("/") + "/i/" + tok
+    if action == "inet":
+        return {**new, **ui.ss_inet_link_card(url, ss.TOKEN_TTL // 60)}
     return {**new, **ui.ss_link_card(url, ss.TOKEN_TTL // 60)}
 
 
@@ -990,6 +1008,66 @@ def _admin_block(cfg: dict, ip: str) -> bool:
     return r is not None
 
 
+INET_TEXT = {
+    "vpn": "Це адреса VPN: у VPN інтернет іде напряму, «інтернет на годину» не потрібен.",
+    "external": "Це зовнішня адреса. «Інтернет на годину» дається лише робочим компʼютерам у мережі компанії.",
+    "denied": "Для цієї мережі «інтернет на годину» недоступний.",
+}
+
+
+async def unblock_core(cfg: dict, email: str, ip: str, admin: bool, via: str = "") -> tuple[str, str, str]:
+    """Checks + wan-block removal, shared by the Cloud Run link and the form. -> (code, kind, text for the user)."""
+    kind = await asyncio.to_thread(ss.classify, cfg, ip)
+    e = netdiag._e
+    if kind == ss.CORP_EXTERNAL:
+        return "corp", kind, f"⛔ {e(ip)}: " + UNBLOCK_TEXT["corp"]
+    if kind != ss.EXTERNAL:
+        return "not_home", kind, f"⛔ {e(ip)}: " + UNBLOCK_TEXT["not_home"]
+    p, err = netdiag_pa.validate(cfg, "unblock", ip)
+    if not p:
+        return "invalid", kind, f"⛔ {e(err)}"
+    if await asyncio.to_thread(_admin_block, cfg, ip):
+        return "admin_block", kind, f"⛔ {e(ip)}: " + UNBLOCK_TEXT["admin_block"]
+    why = await take(cfg, email, "unblock", admin, extra=(f"ip:{ip}",))
+    if why:
+        return "cooldown", kind, why
+    if via:
+        p["via"] = via
+    ok, _text = await asyncio.to_thread(netdiag_pa.execute, cfg, p, email, secrets.token_hex(3))   # notifies admins
+    if ok:
+        return "ok", kind, (f"✅ Блокування з <b>{e(ip)}</b> знято (якщо воно було). Доступ відновиться за хвилину; "
+                            "якщо ні — «Повідомити IT».")
+    return "pa_error", kind, "⚠️ Не вдалося зняти блокування — спробуйте пізніше або «Повідомити IT»."
+
+
+async def inet_core(cfg: dict, email: str, ip: str, admin: bool, via: str = "") -> tuple[str, str, str]:
+    """tmp-inet for one hour on an internal office IP (R4/R5), shared by the /i/ link and the form."""
+    kind = await asyncio.to_thread(ss.classify, cfg, ip)
+    e = netdiag._e
+    if kind == ss.INVALID:
+        return "bad_ip", kind, "⛔ Некоректна IP-адреса."
+    if kind == ss.VPN:
+        return "vpn", kind, f"⛔ {e(ip)}: " + INET_TEXT["vpn"]
+    if kind in (ss.EXTERNAL, ss.CORP_EXTERNAL):
+        return "external", kind, f"⛔ {e(ip)}: " + INET_TEXT["external"]
+    if kind != ss.INTERNAL:
+        return "denied", kind, f"⛔ {e(ip)}: " + INET_TEXT["denied"]
+    p, err = netdiag_pa.validate(cfg, "inet", ip, hours=1)
+    if not p:
+        return "invalid", kind, f"⛔ {e(err)}"
+    why = await take(cfg, email, "inet", admin, extra=(f"ip:{ip}",))
+    if why:
+        return "cooldown", kind, why
+    if via:
+        p["via"] = via
+    ok, _text = await asyncio.to_thread(netdiag_pa.execute, cfg, p, email, secrets.token_hex(3))
+    if ok:
+        till = time.strftime("%H:%M", time.localtime(time.time() + 3600))
+        return "ok", kind, (f"✅ Для <b>{e(ip)}</b> відкрито інтернет на годину (до {till}). Якщо програма не "
+                            "підключилась — перезапустіть її.")
+    return "pa_error", kind, "⚠️ Не вдалося відкрити доступ — спробуйте пізніше або «Повідомити IT»."
+
+
 async def user_unblock(cfg: dict, token: str, ip: str) -> str:
     """One message from the Cloud Run page: {token, ip as seen by Google}. Returns a result code (for tests/log)."""
     try:
@@ -1003,15 +1081,12 @@ async def user_unblock(cfg: dict, token: str, ip: str) -> str:
         return "bad_token"
     email = t["email"]
 
-    async def reply(text: str) -> None:
-        if t.get("space") or t.get("msg"):
-            await asyncio.to_thread(deliver, cfg, t.get("space") or "", t.get("thread") or "", t.get("msg") or "",
-                                    ui.screen({"text": text}))
-
     async def done(code: str, kind: str, text: str) -> str:
         await asyncio.to_thread(ss.log_event, cfg, email, "unblock", ip, kind, code)
         log.info(f"ss-unblock user={email} ip={ip} kind={kind} result={code}")
-        await reply(text)
+        if t.get("space") or t.get("msg"):
+            await asyncio.to_thread(deliver, cfg, t.get("space") or "", t.get("thread") or "", t.get("msg") or "",
+                                    ui.screen({"text": text}))
         return code
 
     if t.get("action") != "unblock":
@@ -1019,26 +1094,41 @@ async def user_unblock(cfg: dict, token: str, ip: str) -> str:
     role = await asyncio.to_thread(user_role, cfg, email)
     if role is None:
         return await done("no_role", "-", "⛔ Самообслуговування зараз вимкнене.")
-    kind = await asyncio.to_thread(ss.classify, cfg, ip)
-    e = netdiag._e
-    if kind == ss.CORP_EXTERNAL:
-        return await done("corp", kind, f"⛔ {e(ip)}: " + UNBLOCK_TEXT["corp"])
-    if kind != ss.EXTERNAL:
-        return await done("not_home", kind, f"⛔ {e(ip)}: " + UNBLOCK_TEXT["not_home"])
-    p, err = netdiag_pa.validate(cfg, "unblock", ip)
-    if not p:
-        return await done("invalid", kind, f"⛔ {e(err)}")
-    if await asyncio.to_thread(_admin_block, cfg, ip):
-        return await done("admin_block", kind, f"⛔ {e(ip)}: " + UNBLOCK_TEXT["admin_block"])
-    why = await take(cfg, email, "unblock", role == roles.ADMIN, extra=(f"ip:{ip}",))
-    if why:
-        return await done("cooldown", kind, why)
-    aid = secrets.token_hex(3)
-    ok, _text = await asyncio.to_thread(netdiag_pa.execute, cfg, p, email, aid)   # also notifies the admins' space
-    if ok:
-        return await done("ok", kind, f"✅ Блокування з <b>{e(ip)}</b> знято (якщо воно було). Доступ відновиться "
-                                      "за хвилину; якщо ні — «Повідомити IT».")
-    return await done("pa_error", kind, "⚠️ Не вдалося зняти блокування — спробуйте пізніше або «Повідомити IT».")
+    return await done(*await unblock_core(cfg, email, ip, role == roles.ADMIN))
+
+
+# ---- Google Form (replaces the wimip Web App; decision 2026-12-06: the IP is typed in the form, as in wimip).
+# Path: form script -> Cloud Run /form (Google ID token of the form owner, checked there) -> Pub/Sub -> this poller.
+# Nothing new is reachable from the internet on our side; the topic accepts publishes only from the Cloud Run SA.
+FORM_ACTIONS = {"unblock": "unblock", "inet": "inet"}
+FORM_MAX_AGE = 1800      # form requests survive a bot restart / short outage; older ones are logged as stale
+TAG_RE = re.compile(r"<[^>]+>")
+
+
+def form_email(cfg: dict, email) -> str | None:
+    """The respondent's verified email from the form; only our domain."""
+    dom = re.escape(str(cfg.get("netdiag_allowed_domain") or "modern-expo.com").lower())
+    em = str(email or "").strip().lower()
+    return em if re.fullmatch(r"[a-z0-9._%+-]{1,64}@" + dom, em) else None
+
+
+async def form_request(cfg: dict, email: str, action: str, ip: str) -> tuple[str, str]:
+    """Never admin here: a form answer is not a Chat-authenticated session, so cooldowns always apply."""
+    try:
+        ip = str(ipaddress.IPv4Address(str(ip or "").strip()))
+    except ValueError:
+        ip = "-"         # never log the raw typed string
+        code, kind, text = "bad_ip", "-", "⛔ Некоректна IP-адреса. Приклад: 93.75.1.2"
+    else:
+        if not bool(roles.get_setting(cfg, "selfservice_enabled")):
+            code, kind, text = "disabled", "-", "⛔ Самообслуговування зараз вимкнене."
+        elif action == "unblock":
+            code, kind, text = await unblock_core(cfg, email, ip, False, via="форма")
+        else:
+            code, kind, text = await inet_core(cfg, email, ip, False, via="форма")
+    await asyncio.to_thread(ss.log_event, cfg, email, action, ip, kind, code, "form")
+    log.info(f"ss-form user={email} action={action} ip={ip} kind={kind} result={code}")
+    return code, TAG_RE.sub("", text)
 
 
 PUBSUB_SCOPE = "https://www.googleapis.com/auth/pubsub"
@@ -1077,14 +1167,37 @@ def pubsub_pull(cfg: dict, sub: str) -> list[dict]:
             data = json.loads(base64.b64decode(msg.get("data") or b"").decode("utf-8"))
             pt = msg.get("publishTime", "")
             age = time.time() - calendar.timegm(time.strptime(pt[:19], "%Y-%m-%dT%H:%M:%S")) if pt else 0
-            if age > ss.TOKEN_TTL + 60:
-                log.info("ss-unblock dropped stale message")
+            is_form = isinstance(data, dict) and isinstance(data.get("form"), dict)
+            if age > (FORM_MAX_AGE if is_form else ss.TOKEN_TTL + 60):
+                if is_form:
+                    f = data["form"]
+                    em, act = form_email(cfg, f.get("email")) or "-", FORM_ACTIONS.get(str(f.get("action")), "-")
+                    ss.log_event(cfg, em, act, "", "-", "stale", "form")
+                    log.warning(f"ss-form dropped stale message user={em} action={act} age={int(age)}s")
+                else:
+                    log.info("ss-unblock dropped stale message")
                 continue
             if isinstance(data, dict) and isinstance(data.get("t"), str) and isinstance(data.get("ip"), str):
                 out.append({"t": data["t"][:64], "ip": data["ip"][:64]})
+            elif isinstance(data, dict) and isinstance(data.get("form"), dict):
+                f = data["form"]
+                if all(isinstance(f.get(k), str) for k in ("email", "action", "ip")):
+                    out.append({"form": {k: f[k][:128] for k in ("email", "action", "ip")}})
         except Exception as e:
             log.warning(f"ss-unblock bad message: {type(e).__name__}")
     return out
+
+
+async def form_message(cfg: dict, f: dict) -> str:
+    email, action = form_email(cfg, f.get("email")), FORM_ACTIONS.get(f.get("action", ""))
+    if not email or not action:
+        log.info("ss-form refused: bad email or action")
+        return "bad_request"
+    if not cfg.get("netdiag_form_enabled"):
+        await asyncio.to_thread(ss.log_event, cfg, email, action, f.get("ip", "")[:64], "-", "form_off", "form")
+        log.info(f"ss-form user={email} action={action} result=form_off")
+        return "form_off"
+    return (await form_request(cfg, email, action, f.get("ip", "")))[0]
 
 
 async def unblock_poller() -> None:
@@ -1097,7 +1210,10 @@ async def unblock_poller() -> None:
         try:
             items = await asyncio.to_thread(pubsub_pull, cfg, sub)
             for it in items:
-                await user_unblock(cfg, it["t"], it["ip"])
+                if "form" in it:
+                    await form_message(cfg, it["form"])
+                else:
+                    await user_unblock(cfg, it["t"], it["ip"])
             if not items:
                 await asyncio.sleep(2)
         except Exception as e:

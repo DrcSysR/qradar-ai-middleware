@@ -71,6 +71,7 @@ def home(email: str, pa: bool, settings: bool = False, unblock: bool = False) ->
     if settings:
         buttons += [button("Налаштування", "set_show", icon="settings"),
                     button("Перевірити як користувач", "ss_check", icon="network_check")]
+        buttons.append(button("Інтернет на годину (як користувач)", "ss_inet", icon="public"))
         if unblock:
             buttons.append(button("Розблокувати домашню IP (як користувач)", "ss_unblock", icon="lock_open"))
     widgets = [
@@ -97,6 +98,7 @@ def user_home(note: str = "", unblock: bool = False) -> dict:
     """Картка звичайного користувача."""
     btns = [button("Перевірити моє підключення", "ss_check", icon="network_check", filled=True),
             button("Повідомити IT", "dlg_notify", dialog=True, icon="support_agent")]
+    btns.insert(1, button("Інтернет на годину", "ss_inet", icon="public"))
     if unblock:
         btns.append(button("Розблокувати домашню IP", "ss_unblock", icon="lock_open"))
     widgets = [{"textParagraph": {"text": USER_HOME_TEXT}}, {"buttonList": {"buttons": btns}}]
@@ -116,6 +118,15 @@ def ss_link_card(url: str, ttl_min: int) -> dict:
                 {"textParagraph": {"text": f"Відкрийте посилання <b>на тому пристрої</b>, з яким проблема (діє {ttl_min} хв, "
                                            "один раз). Результат прийде сюди."}},
                 {"buttonList": {"buttons": [{"text": "Визначити цей пристрій", "icon": _icon("open_in_new"),
+                                             "type": "FILLED", "onClick": {"openLink": {"url": url}}}]}}]}]}}]}
+
+
+def ss_inet_link_card(url: str, ttl_min: int) -> dict:
+    return {"fallbackText": "Посилання: інтернет на годину",
+            "cardsV2": [{"cardId": "ss_inet", "card": {"sections": [{"widgets": [
+                {"textParagraph": {"text": f"Відкрийте посилання <b>на тому компʼютері</b>, якому потрібен інтернет "
+                                           f"(діє {ttl_min} хв, один раз). Доступ відкриється на годину для цього компʼютера."}},
+                {"buttonList": {"buttons": [{"text": "Відкрити інтернет на годину", "icon": _icon("open_in_new"),
                                              "type": "FILLED", "onClick": {"openLink": {"url": url}}}]}}]}]}}]}
 
 

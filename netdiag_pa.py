@@ -338,8 +338,9 @@ WEBHOOK_RE = re.compile(r"^https://chat\.googleapis\.com/v1/spaces/[A-Za-z0-9_-]
 def _notify_text(user: str, p: dict, ok: bool, text: str, aid: str) -> str:
     what = {"unblock": "зняття wan-block", "block": "БЛОКУВАННЯ (wan-block)"}.get(p["op"], "tmp-inet")
     mark = "✅" if ok else "⚠️ НЕВДАЛО"
+    via = f" · через: {p['via']} (IP введено вручну)" if p.get("via") else ""
     return (f"🔐 *netdiag → pa-vm*: {what} {mark}\n"
-            f"IP: `{p['ip']}` · хто: {user or '?'} · дія #{aid or '-'}\n{text[:300]}")
+            f"IP: `{p['ip']}` · хто: {user or '?'}{via} · дія #{aid or '-'}\n{text[:300]}")
 
 
 def notify(cfg: dict, user: str, p: dict, ok: bool, text: str, aid: str = "") -> None:
