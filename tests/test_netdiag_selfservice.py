@@ -503,7 +503,7 @@ import json as _json  # noqa: E402
 @pytest.fixture
 def form_on(cfg, pa_calls, monkeypatch):
     cfg["netdiag_form_enabled"] = True
-    monkeypatch.setattr(nb, "find_dm", lambda c, e: "spaces/DM1" if e == USER else None)
+    monkeypatch.setattr(nb, "find_dm", lambda c, e: ("spaces/DM1", "classic") if e == USER else None)
     return cfg
 
 
@@ -664,8 +664,8 @@ def test_dm_space_learned_from_events_and_forgotten(cfg, monkeypatch):
     ev = {"type": "MESSAGE", "user": {"type": "HUMAN", "email": USER}, "space": {"name": "spaces/DMu", "type": "DM"},
           "message": {"text": "меню"}}
     run(nb.chat(CReq(ev)))
-    assert nb.find_dm(cfg, USER) == "spaces/DMu"
+    assert nb.find_dm(cfg, USER) == ("spaces/DMu", "classic")
     run(nb.chat(CReq({**ev, "space": {"name": "spaces/GRP", "type": "ROOM"}})))     # group spaces are not stored
-    assert nb.find_dm(cfg, USER) == "spaces/DMu"
+    assert nb.find_dm(cfg, USER) == ("spaces/DMu", "classic")
     run(nb.chat(CReq({**ev, "type": "REMOVED_FROM_SPACE"})))
     assert nb.find_dm(cfg, USER) is None

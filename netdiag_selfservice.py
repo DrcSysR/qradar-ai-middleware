@@ -33,7 +33,7 @@ KIND_TEXT = {
 }
 
 SS_SQL = """
-CREATE TABLE IF NOT EXISTS dm_spaces (email TEXT PRIMARY KEY, space TEXT NOT NULL, ts INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS dm_spaces (email TEXT PRIMARY KEY, space TEXT NOT NULL, ts INTEGER NOT NULL, app TEXT);
 CREATE TABLE IF NOT EXISTS ss_tokens (token TEXT PRIMARY KEY, email TEXT NOT NULL, action TEXT NOT NULL,
   space TEXT, thread TEXT, created INTEGER NOT NULL, exp INTEGER NOT NULL, used INTEGER, ip TEXT);
 CREATE INDEX IF NOT EXISTS ss_tokens_email ON ss_tokens(email, created);
@@ -48,9 +48,13 @@ def _db(cfg: dict):
     con = netdiag.db(cfg)
     con.executescript(roles.SETTINGS_SQL + SS_SQL)
     # CREATE TABLE IF NOT EXISTS не додає колонок у вже створену таблицю (E2 04.12 жила без msg)
-    if "msg" not in {r[1] for r in con.execute("PRAGMA table_info(ss_tokens)")}:
-        con.execute("ALTER TABLE ss_tokens ADD COLUMN msg TEXT")
-        con.commit()
+    have = {r[1] for r in con.execute("PRAGMA table_info(ss_tokens)")}
+    for col in ("msg", "app"):
+        if col not in have:
+            con.execute(f"ALTER TABLE ss_tokens ADD COLUMN {col} TEXT")
+    if "app" not in {r[1] for r in con.execute("PRAGMA table_info(dm_spaces)")}:
+        con.execute("ALTER TABLE dm_spaces ADD COLUMN app TEXT")
+    con.commit()
     return con
 
 
@@ -93,7 +97,8 @@ def classify(cfg: dict, ip: str) -> str:
 
 
 # ============================================================================ токени
-def mint(cfg: dict, email: str, action: str, space: str, thread: str, msg: str = "") -> tuple[str | None, int]:
+def mint(cfg: dict, email: str, action: str, space: str, thread: str, msg: str = "",
+         app: str = "classic") -> tuple[str | None, int]:
     """-> (token, 0) або (None, секунд до наступної спроби)."""
     now = int(time.time())
     con = _db(cfg)
@@ -101,8 +106,8 @@ def mint(cfg: dict, email: str, action: str, space: str, thread: str, msg: str =
         with con:
             con.execute("DELETE FROM ss_tokens WHERE exp < ?", (now - 86400,))
             tok = secrets.token_urlsafe(24)
-            con.execute("INSERT INTO ss_tokens (token, email, action, space, thread, msg, created, exp) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (tok, email, action, space, thread, msg, now, now + TOKEN_TTL))
+            con.execute("INSERT INTO ss_tokens (token, email, action, space, thread, msg, created, exp, app) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", (tok, email, action, space, thread, msg, now, now + TOKEN_TTL, app))
         return tok, 0
     finally:
         con.close()
@@ -134,7 +139,7 @@ def redeem(cfg: dict, token: str, ip: str) -> dict | None:
                               (now, ip, token, now))
             if cur.rowcount != 1:
                 return None
-            r = con.execute("SELECT email, action, space, thread, msg FROM ss_tokens WHERE token = ?", (token,)).fetchone()
+            r = con.execute("SELECT email, action, space, thread, msg, app FROM ss_tokens WHERE token = ?", (token,)).fetchone()
         return dict(r)
     finally:
         con.close()
@@ -290,14 +295,14 @@ def remember(cfg: dict, email: str, ip: str, kind: str) -> None:
         con.close()
 
 
-def remember_dm(cfg: dict, email: str, space: str) -> None:
+def remember_dm(cfg: dict, email: str, space: str, app: str = "classic") -> None:
     """The user's DM space with the bot, learned from Chat events (the app cannot look it up by email)."""
     con = _db(cfg)
     try:
         with con:
-            con.execute("INSERT INTO dm_spaces (email, space, ts) VALUES (?, ?, ?) "
-                        "ON CONFLICT(email) DO UPDATE SET space = excluded.space, ts = excluded.ts",
-                        (email, space, int(time.time())))
+            con.execute("INSERT INTO dm_spaces (email, space, ts, app) VALUES (?, ?, ?, ?) "
+                        "ON CONFLICT(email) DO UPDATE SET space = excluded.space, ts = excluded.ts, app = excluded.app",
+                        (email, space, int(time.time()), app))
     finally:
         con.close()
 
@@ -311,13 +316,14 @@ def forget_dm(cfg: dict, email: str) -> None:
         con.close()
 
 
-def get_dm(cfg: dict, email: str) -> str | None:
+def get_dm(cfg: dict, email: str) -> tuple[str, str] | None:
+    """-> (space, app) of the user's DM with the bot, or None."""
     con = _db(cfg)
     try:
-        r = con.execute("SELECT space FROM dm_spaces WHERE email = ?", (email,)).fetchone()
+        r = con.execute("SELECT space, app FROM dm_spaces WHERE email = ?", (email,)).fetchone()
     finally:
         con.close()
-    return r[0] if r else None
+    return (r[0], r[1] or "classic") if r else None
 
 
 # ============================================================================ сторінка

@@ -25,6 +25,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import calendar
+import contextvars
 import ipaddress
 import json
 import logging
@@ -40,6 +41,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 
 import netdiag
+import netdiag_addon as addon
 import netdiag_ai
 import netdiag_oui
 import netdiag_pa
@@ -152,10 +154,17 @@ def _google_certs(kid: str) -> dict[str, str]:
 
 
 def verify_chat_token(token: str, audience: str) -> bool:
+    return verify_google_token(token, audience, CHAT_ISSUER, "chat")
+
+
+def verify_google_token(token: str, audience: str, email: str, what: str) -> bool:
+    """Google-signed OIDC token: iss accounts.google.com, aud = our endpoint URL, email = the expected Google SA."""
     from google.auth import jwt
+    if not audience or not email:
+        return False
     kid = _jwt_kid(token)
     if not kid:
-        log.warning("chat token rejected: malformed")
+        log.warning(f"{what} token rejected: malformed")
         return False
     try:
         certs = _google_certs(kid)
@@ -164,12 +173,12 @@ def verify_chat_token(token: str, audience: str) -> bool:
             return False
         claims = jwt.decode(token, certs={kid: certs[kid]}, audience=audience, clock_skew_in_seconds=30)
     except Exception as e:  # будь-яка помилка перевірки = відмова
-        log.warning(f"chat token rejected: {type(e).__name__}")
+        log.warning(f"{what} token rejected: {type(e).__name__}")
         return False
-    ok = (claims.get("iss") in GOOGLE_ISSUERS and claims.get("email") == CHAT_ISSUER
+    ok = (claims.get("iss") in GOOGLE_ISSUERS and str(claims.get("email", "")).lower() == email.lower()
           and claims.get("email_verified", False))
-    if not ok:
-        log.warning("chat token rejected: issuer/email")
+    if not ok:     # aud already matched; the signer email is not a secret and is needed to configure a new project
+        log.warning(f"{what} token rejected: issuer/email email={str(claims.get('email', ''))[:120]}")
     return ok
 
 
@@ -250,15 +259,38 @@ _chat_session = None
 _bg_tasks: set = set()
 
 
+# Two Chat apps during the migration (EA): "classic" (project me-network-diagnistics, key netdiag_sa_key_file) and
+# "addon" (Workspace add-on project, key netdiag_addon_sa_key_file). A DM belongs to exactly one app, so every
+# async send must use that app's identity; stored spaces (tokens, DMs, AI jobs) remember their app.
+APPS = ("classic", "addon")
+APP: contextvars.ContextVar[str] = contextvars.ContextVar("netdiag_chat_app", default="classic")
+_chat_sessions: dict[str, object] = {}
+
+
+def use_app(app) -> str:
+    """Set the current request/task app from a stored value (unknown -> classic). Returns the app."""
+    a = app if app in APPS else "classic"
+    APP.set(a)
+    return a
+
+
 def _chat(cfg: dict):
-    global _chat_session
+    app = APP.get()
     with _ci_lock:
-        if _chat_session is None:
+        if app not in _chat_sessions:
             from google.auth.transport.requests import AuthorizedSession
             from google.oauth2 import service_account
-            creds = service_account.Credentials.from_service_account_file(cfg.get("netdiag_sa_key_file"), scopes=[CHAT_SCOPE])
-            _chat_session = AuthorizedSession(creds)
-        return _chat_session
+            key = cfg.get("netdiag_addon_sa_key_file") if app == "addon" else cfg.get("netdiag_sa_key_file")
+            creds = service_account.Credentials.from_service_account_file(key, scopes=[CHAT_SCOPE])
+            _chat_sessions[app] = AuthorizedSession(creds)
+        return _chat_sessions[app]
+
+
+def _for_app(body: dict) -> dict:
+    """Cards posted over REST by the add-on app need the endpoint URL in every button (see netdiag_addon)."""
+    if APP.get() == "addon":
+        return addon.rewrite_actions(body, conf().get("netdiag_addon_audience"))
+    return body
 
 
 def chat_post(cfg: dict, space: str, body: dict, thread: str = "") -> bool:
@@ -267,7 +299,7 @@ def chat_post(cfg: dict, space: str, body: dict, thread: str = "") -> bool:
     if not SPACE_RE.match(space or ""):
         log.error("chat_post: некоректний space")
         return False
-    msg = {k: v for k, v in body.items() if k in ("text", "cardsV2", "fallbackText")}
+    msg = _for_app({k: v for k, v in body.items() if k in ("text", "cardsV2", "fallbackText")})
     params = {}
     if thread and THREAD_RE.match(thread):
         msg["thread"] = {"name": thread}
@@ -291,7 +323,7 @@ def chat_patch(cfg: dict, msg_name: str, body: dict) -> bool:
     if not MSG_RE.match(msg_name or ""):
         return False
     msg = {k: body.get(k) for k in ("text", "cardsV2")}
-    msg = {"text": msg["text"] or "", "cardsV2": msg["cardsV2"] or []}
+    msg = _for_app({"text": msg["text"] or "", "cardsV2": msg["cardsV2"] or []})
     try:
         r = _chat(cfg).patch(f"https://chat.googleapis.com/v1/{msg_name}", params={"updateMask": "text,cardsV2"},
                              json=msg, timeout=20)
@@ -574,6 +606,7 @@ async def ai_worker() -> None:
             cfg = conf()
             job, expired = await asyncio.to_thread(netdiag_ai.claim, cfg)
             for x in expired:
+                use_app(x.get("app"))
                 await asyncio.to_thread(chat_post, cfg, x["space"], {"text": (
                     f"⌛ Аналітика {x.get('ip') or x['mac']} (дія #{x['id']}) не дочекалась черги — запустіть ще раз."
                 )}, x.get("thread") or "")
@@ -584,6 +617,7 @@ async def ai_worker() -> None:
                 except asyncio.TimeoutError:
                     pass
                 continue
+            use_app(job.get("app"))
             log.info(f"[#{job['id']}] ai start mac={job['mac']} waited={job['started'] - job['created']}s")
             try:
                 await ai_run(cfg, job)
@@ -661,6 +695,7 @@ async def ss_post(token: str, request: Request):
     t = await asyncio.to_thread(ss.redeem, cfg, token, ip)
     if not t:
         return _ss_html(SS_BAD_LINK, 410)
+    use_app(t.get("app"))            # results go back through the app that issued the link
     email = t["email"]
     if t.get("action") not in ("check", "ident", "inet"):
         await asyncio.to_thread(ss.log_event, cfg, email, "ident", ip, "-", "wrong_action")
@@ -741,6 +776,37 @@ async def chat(request: Request):
     if not isinstance(event, dict):
         return JSONResponse({"error": "bad request"}, status_code=400)
 
+    return JSONResponse(await handle_event(cfg, event))
+
+
+@app.post("/addon")
+async def addon_event(request: Request):
+    """Workspace add-on flavour of the same bot (EA): Google OIDC of the add-on SA, event translated to the classic shape."""
+    cfg = conf()
+    peer = request.client.host if request.client else ""
+    if peer not in set(cfg.get("netdiag_trusted_proxies")):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    if not cfg.get("netdiag_addon_enabled"):
+        return JSONResponse({"error": "not found"}, status_code=404)
+    scheme, _, token = request.headers.get("authorization", "").partition(" ")
+    if scheme.lower() != "bearer" or not token.strip():
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+    if not await asyncio.to_thread(verify_google_token, token.strip(), cfg.get("netdiag_addon_audience"),
+                                   cfg.get("netdiag_addon_sa_email"), "addon"):
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+    try:
+        raw = await request.json()
+    except Exception:
+        return JSONResponse({"error": "bad request"}, status_code=400)
+    event = addon.to_classic(raw) if isinstance(raw, dict) else None
+    if event is None:
+        return JSONResponse({})
+    use_app("addon")
+    return JSONResponse(addon.from_classic(await handle_event(cfg, event), cfg.get("netdiag_addon_audience")))
+
+
+async def handle_event(cfg: dict, event: dict) -> dict:
+    """One Chat event (classic shape), already authenticated. Returns the classic-dialect reply."""
     etype = event.get("type")
     user = event.get("user") or {}
     email = (user.get("email") or "").strip().lower() if user.get("type") == "HUMAN" else ""
@@ -748,66 +814,66 @@ async def chat(request: Request):
     if etype == "REMOVED_FROM_SPACE" and email and dm_space:
         await asyncio.to_thread(ss.forget_dm, cfg, email)
     if etype not in ("MESSAGE", "ADDED_TO_SPACE", "CARD_CLICKED"):
-        return JSONResponse({})
+        return ({})
     role = await asyncio.to_thread(user_role, cfg, email)
     if role is not None and email and SPACE_RE.match(dm_space):
-        await asyncio.to_thread(ss.remember_dm, cfg, email, dm_space)    # where to send form results
+        await asyncio.to_thread(ss.remember_dm, cfg, email, dm_space, APP.get())    # where to send form results
     if role is None:
         log.info(f"deny user={email or '?'} event={etype}")
         if event.get("isDialogEvent"):
-            return JSONResponse(ui.dialog_error("У вас немає доступу до діагностики мережі."))
-        return JSONResponse({"text": "⛔ У вас немає доступу до діагностики мережі. Зверніться до NOC."})
+            return (ui.dialog_error("У вас немає доступу до діагностики мережі."))
+        return ({"text": "⛔ У вас немає доступу до діагностики мережі. Зверніться до NOC."})
     note = ""
     if role == roles.ADMIN and not is_dm(event) and await asyncio.to_thread(roles.selfservice_on, cfg):
         # адмінські дії і технічні деталі — лише в особистому чаті (тут їх бачили б усі учасники простору)
         role, note = roles.USER, "Адмінські функції доступні лише в особистому чаті з ботом."
     if role == roles.USER:
-        return JSONResponse(await user_event(cfg, event, email, note))
+        return (await user_event(cfg, event, email, note))
     if etype == "CARD_CLICKED":
         try:
-            return JSONResponse(ui.as_screen(await card_clicked(cfg, event, email)))
+            return (ui.as_screen(await card_clicked(cfg, event, email)))
         except Exception as e:
             log.exception(f"card click failed: {e}")
             if event.get("isDialogEvent"):
-                return JSONResponse(ui.dialog_error("Внутрішня помилка — деталі в журналі бота."))
-            return JSONResponse({"actionResponse": {"type": "NEW_MESSAGE"}, "text": "⚠️ Внутрішня помилка — деталі в журналі бота."})
+                return (ui.dialog_error("Внутрішня помилка — деталі в журналі бота."))
+            return ({"actionResponse": {"type": "NEW_MESSAGE"}, "text": "⚠️ Внутрішня помилка — деталі в журналі бота."})
     text = ((event.get("message") or {}).get("argumentText") or (event.get("message") or {}).get("text") or "")[:500]
     pa = await asyncio.to_thread(pa_allowed, cfg, email)
     if etype == "ADDED_TO_SPACE" or not text.strip() or text.strip().lower() in ("help", "/help", "допомога", "?", "меню", "menu", "/menu", "start", "/start"):
         log.info(f"home user={email} event={etype} dm={is_dm(event)}")
-        return JSONResponse(ui.home(email, pa, settings=is_dm(event), unblock=unblock_on(cfg)))
+        return (ui.home(email, pa, settings=is_dm(event), unblock=unblock_on(cfg)))
     if MEMO_RE.match(text):
-        return JSONResponse({"text": ui.memo(pa)})
+        return ({"text": ui.memo(pa)})
     if text.strip().lower() in ("налаштування", "settings", "/settings"):
         if not is_dm(event):
-            return JSONResponse({"text": "Налаштування — лише в особистому чаті з ботом."})
-        return JSONResponse(await asyncio.to_thread(settings_body, cfg))
+            return ({"text": "Налаштування — лише в особистому чаті з ботом."})
+        return (await asyncio.to_thread(settings_body, cfg))
     if not rate_ok(cfg, email):
-        return JSONResponse({"text": "⏳ Забагато запитів — спробуйте за хвилину."})
+        return ({"text": "⏳ Забагато запитів — спробуйте за хвилину."})
     cmd = netdiag_pa.parse_command(text)
     if cmd and cmd["op"] == "log":
         if not pa:
-            return JSONResponse({"text": "⛔ Дії на Palo Alto вам не дозволені."})
-        return JSONResponse(await asyncio.to_thread(netdiag_pa.log_card, cfg, 0))
+            return ({"text": "⛔ Дії на Palo Alto вам не дозволені."})
+        return (await asyncio.to_thread(netdiag_pa.log_card, cfg, 0))
     if cmd and cmd["op"] == "list":
         if not pa:
-            return JSONResponse({"text": "⛔ Дії на Palo Alto вам не дозволені."})
-        return JSONResponse(await asyncio.to_thread(netdiag_pa.blocks_card, cfg))
+            return ({"text": "⛔ Дії на Palo Alto вам не дозволені."})
+        return (await asyncio.to_thread(netdiag_pa.blocks_card, cfg))
     if DIAG_RE.match(text) and not (netdiag.parse_ip(text, cfg) or netdiag.parse_mac(text)):
-        return JSONResponse({"text": "Потрібен IP або MAC. Напр. `діагностика 172.17.104.25`.\n\n" + ui.memo(pa)})
+        return ({"text": "Потрібен IP або MAC. Напр. `діагностика 172.17.104.25`.\n\n" + ui.memo(pa)})
     if cmd:
         log.info(f"pa-ask user={email} op={cmd['op']} ip={cmd.get('ip')}")
         if not pa:
-            return JSONResponse({"text": "⛔ Дії на Palo Alto вам не дозволені."})
+            return ({"text": "⛔ Дії на Palo Alto вам не дозволені."})
         p, err = netdiag_pa.validate(cfg, cmd["op"], cmd.get("ip"), cmd.get("hours"), desc=cmd.get("desc", ""))
         if not p:
-            return JSONResponse({"text": f"⚠️ {err}\n\n{netdiag_pa.HELP_PA}"})
-        return JSONResponse(await asyncio.to_thread(netdiag_pa.confirm_card, cfg, p))
+            return ({"text": f"⚠️ {err}\n\n{netdiag_pa.HELP_PA}"})
+        return (await asyncio.to_thread(netdiag_pa.confirm_card, cfg, p))
     target = netdiag.parse_ip(text, cfg) or netdiag.parse_mac(text)
     log.info(f"query user={email} target={target or '-'} dm={is_dm(event)}")
     if not target:
-        return JSONResponse(ui.home(email, pa, settings=is_dm(event), unblock=unblock_on(cfg)))
-    return JSONResponse(await diag_body(cfg, text, pa))
+        return (ui.home(email, pa, settings=is_dm(event), unblock=unblock_on(cfg)))
+    return (await diag_body(cfg, text, pa))
 
 
 async def diag_body(cfg: dict, text: str, pa: bool) -> dict:
@@ -958,7 +1024,7 @@ async def ss_click(cfg: dict, event: dict, fn: str, email: str, admin: bool) -> 
     action = {"ss_unblock": "unblock", "ss_inet": "inet"}.get(fn, "check")
     tok, _ = await asyncio.to_thread(ss.mint, cfg, email, action, space if SPACE_RE.match(space) else "",
                                      thread if THREAD_RE.match(thread) else "",
-                                     event_msg(event) if MSG_RE.match(event_msg(event)) else "")
+                                     event_msg(event) if MSG_RE.match(event_msg(event)) else "", APP.get())
     log.info(f"ss-mint user={email} action={action}")
     if action == "unblock":
         # token in the URL fragment: never sent in GET, so it is not in Cloud Run request logs
@@ -1084,6 +1150,7 @@ async def user_unblock(cfg: dict, token: str, ip: str) -> str:
     if not t:
         log.info(f"ss-unblock ip={ip} result=bad_token")
         return "bad_token"
+    use_app(t.get("app"))
     email = t["email"]
 
     async def done(code: str, kind: str, text: str) -> str:
@@ -1117,14 +1184,14 @@ def form_email(cfg: dict, email) -> str | None:
     return em if re.fullmatch(r"[a-z0-9._%+-]{1,64}@" + dom, em) else None
 
 
-def find_dm(cfg: dict, email: str) -> str | None:
-    """The user's DM space with the bot, remembered from their Chat events (Chat API cannot look it up by email)."""
+def find_dm(cfg: dict, email: str) -> tuple[str, str] | None:
+    """(space, app) of the user's DM with the bot, remembered from their Chat events (no lookup by email in Chat API)."""
     try:
-        sp = ss.get_dm(cfg, email)
+        got = ss.get_dm(cfg, email)
     except Exception as e:
         log.warning(f"find_dm: {type(e).__name__}")
         return None
-    return sp if sp and SPACE_RE.match(sp) else None
+    return got if got and SPACE_RE.match(got[0]) else None
 
 
 # What a form user is told in the bot DM: the result only, no hosts, services or tags.
@@ -1151,11 +1218,12 @@ def form_dm_text(cfg: dict, action: str, code: str, ip: str, text: str) -> str:
 
 
 def form_dm(cfg: dict, email: str, action: str, code: str, ip: str, text: str) -> None:
-    sp = find_dm(cfg, email)
-    if not sp:
+    got = find_dm(cfg, email)
+    if not got:
         log.info(f"ss-form dm user={email} skipped (no DM with the bot)")
         return
-    ok = chat_post(cfg, sp, {"text": form_dm_text(cfg, action, code, ip, text)})
+    use_app(got[1])
+    ok = chat_post(cfg, got[0], {"text": form_dm_text(cfg, action, code, ip, text)})
     log.info(f"ss-form dm user={email} ok={ok}")
 
 
@@ -1469,7 +1537,7 @@ async def card_clicked(cfg: dict, event: dict, email: str) -> dict:
         allowed = netdiag_ai.WIRED_COMPLAINTS if medium == "wired" else netdiag_ai.WIFI_COMPLAINTS
         complaint = complaint if complaint in allowed else "other"
         job, pos, why = await asyncio.to_thread(netdiag_ai.enqueue, cfg, mac, ip, space, thread, email, complaint, details,
-                                                medium, ctx)
+                                                medium, ctx, APP.get())
         log.info(f"[#{job['id'] if job else '-'}] ai enqueue user={email} mac={mac} ip={ip or '-'} complaint={complaint} "
                  f"pos={pos} {why or 'new'}")
         if why == "full":

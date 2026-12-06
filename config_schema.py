@@ -343,6 +343,13 @@ SCHEMA = {
     # Google Form (wimip replacement, 2026-12-06): requests arrive on the same Pub/Sub subscription via Cloud Run
     # /form (form owner's Google ID token checked there). false = such messages are logged and ignored.
     "netdiag_form_enabled":               (bool, False),
+    # Stage EA: the same bot as a Google Workspace add-on (separate GCP project). /addon verifies the Google OIDC token:
+    # aud = netdiag_addon_audience (the endpoint URL, also put into every button), email = netdiag_addon_sa_email
+    # (service-<project number>@gcp-sa-gsuiteaddons.iam.gserviceaccount.com). Async replies use netdiag_addon_sa_key_file.
+    "netdiag_addon_enabled":              (bool, False),
+    "netdiag_addon_audience":             (str,  ""),
+    "netdiag_addon_sa_email":             (str,  ""),
+    "netdiag_addon_sa_key_file":          (str,  "/opt/qradar-middleware/netdiag_addon_sa.json"),
     # Розширена аналітика Wi-Fi (netdiag_ai.py, 2026-11-13): факти за годину по MAC → LLM через власну чергу
     # ai_jobs у netdiag.db. Провайдер vertex (типово; знеособлені факти) або openai = llm01 (тоді hold:chat).
     "netdiag_ai_minutes":                 (int,  60),
