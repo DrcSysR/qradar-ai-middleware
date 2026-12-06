@@ -19,6 +19,7 @@ AI-тріаж офенсів QRadar: сервіс читає офенс, під�
 - [2026-12-04 — netdiag самообслуговування E4a: розблокування домашньої IP](changes/2026-12-04-netdiag-selfservice-e4a.md)
 - [2026-12-06 — netdiag: Google Form (wimip) → бот; «Інтернет на годину» (E4)](changes/2026-12-06-netdiag-form-e4.md)
 - [2026-12-06 — netdiag → Workspace add-on (EA)](changes/2026-12-06-netdiag-addon-ea.md)
+- [2026-12-06 — аудит безпеки бота netdiag (виправлення після конвертації)](changes/2026-12-06-netdiag-security-audit.md)
 | 2026-12-04 | [netdiag: навігація «на місці» (як у боті тривог), кнопка «Закрити»](changes/2026-12-04-netdiag-inplace-navigation.md) |
 | 2026-12-04 | [netdiag: одноразове посилання «визначити мій пристрій» (/i/<token>) і фільтр мереж — етап E2 самообслуговування](changes/2026-12-04-netdiag-selfservice-e2-ident.md) |
 | 2026-12-04 | [netdiag: ролі користувач/адмін, налаштування в БД, картка користувача — етап E1 самообслуговування](changes/2026-12-04-netdiag-selfservice-e1-roles.md) |

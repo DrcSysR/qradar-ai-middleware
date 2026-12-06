@@ -259,9 +259,9 @@ _chat_session = None
 _bg_tasks: set = set()
 
 
-# Two Chat apps during the migration (EA): "classic" (project me-network-diagnistics, key netdiag_sa_key_file) and
-# "addon" (Workspace add-on project, key netdiag_addon_sa_key_file). A DM belongs to exactly one app, so every
-# async send must use that app's identity; stored spaces (tokens, DMs, AI jobs) remember their app.
+# Two Chat app flavours during the migration (EA), converted in place in project me-network-diagnistics: "classic"
+# (/chat) and "addon" (/addon). Both send with the same project SA (netdiag_sa_key_file) unless
+# netdiag_addon_sa_key_file overrides it; the stored app (tokens, DMs, AI jobs) decides how buttons are written.
 APPS = ("classic", "addon")
 APP: contextvars.ContextVar[str] = contextvars.ContextVar("netdiag_chat_app", default="classic")
 _chat_sessions: dict[str, object] = {}
@@ -280,7 +280,9 @@ def _chat(cfg: dict):
         if app not in _chat_sessions:
             from google.auth.transport.requests import AuthorizedSession
             from google.oauth2 import service_account
-            key = cfg.get("netdiag_addon_sa_key_file") if app == "addon" else cfg.get("netdiag_sa_key_file")
+            key = cfg.get("netdiag_sa_key_file")
+            if app == "addon" and cfg.get("netdiag_addon_sa_key_file"):
+                key = cfg["netdiag_addon_sa_key_file"]
             creds = service_account.Credentials.from_service_account_file(key, scopes=[CHAT_SCOPE])
             _chat_sessions[app] = AuthorizedSession(creds)
         return _chat_sessions[app]
