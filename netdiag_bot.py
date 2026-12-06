@@ -282,7 +282,7 @@ def _chat(cfg: dict):
             from google.oauth2 import service_account
             key = cfg.get("netdiag_sa_key_file")
             if app == "addon" and cfg.get("netdiag_addon_sa_key_file"):
-                key = cfg["netdiag_addon_sa_key_file"]
+                key = cfg.get("netdiag_addon_sa_key_file")
             creds = service_account.Credentials.from_service_account_file(key, scopes=[CHAT_SCOPE])
             _chat_sessions[app] = AuthorizedSession(creds)
         return _chat_sessions[app]
