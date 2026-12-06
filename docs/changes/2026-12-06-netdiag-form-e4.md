@@ -27,3 +27,11 @@ Form submit (installable trigger) → `POST https://netdiag-whoami-…run.app/fo
 
 ## Not yet (rest of E4)
 «Завершити зараз», reminder 5 min before the end, syslog to QRadar, 90-day log + Sheet export.
+
+## Result to the form user in the bot DM (2026-12-06, branch `netdiag-form-dm`)
+- If the respondent has a DM with the bot, the bot posts the result there: «IP … розблоковано» / «Доступ надано … на 1 годину
+  (до HH:MM)», «Дію записано; наступний такий запит — через X», or a short refusal / «можна повторити о HH:MM».
+  No hosts, services, tags or internal reasons (validation errors → generic text). Without a DM — nothing (as before).
+- Chat API with app auth cannot find a DM by email (`findDirectMessage` with `users/<email>` → 403 "email aliases"),
+  so the bot remembers `email → DM space` from the user's own Chat events (`dm_spaces` in netdiag.db; only users with a role;
+  REMOVED_FROM_SPACE deletes it). A user who has not written to the bot since the deploy gets no DM until they do.
