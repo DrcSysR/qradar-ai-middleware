@@ -493,3 +493,93 @@ def test_pubsub_pull_read_timeout_is_empty(cfg, monkeypatch):
             raise requests.exceptions.ReadTimeout()
     monkeypatch.setattr(nb, "_pubsub", lambda c: S())
     assert nb.pubsub_pull(cfg, "projects/p/subscriptions/s") == []
+
+
+# ---- Google Form -> Cloud Run /form -> Pub/Sub -> bot (wimip replacement, 2026-12-06) and E4 core
+import base64 as _b64  # noqa: E402
+import json as _json  # noqa: E402
+
+
+@pytest.fixture
+def form_on(cfg, pa_calls):
+    cfg["netdiag_form_enabled"] = True
+    return cfg
+
+
+def _form(cfg, email=USER, action="unblock", ip="93.75.1.2"):
+    return run(nb.form_message(cfg, {"email": email, "action": action, "ip": ip}))
+
+
+def test_form_unblock_ok_marks_source(form_on, pa_calls):
+    assert _form(form_on, email=USER.upper(), ip=" 93.75.1.2 ") == "ok"
+    p, who = pa_calls[0]
+    assert p["op"] == "unblock" and p["ip"] == "93.75.1.2" and p["via"] == "форма" and who == USER
+    assert "через: форма" in netdiag_pa._notify_text(who, p, True, "ok", "a1")
+
+
+def test_form_inet_ok_then_cooldown(form_on, pa_calls):
+    assert _form(form_on, action="inet", ip="172.17.104.10") == "ok"
+    assert pa_calls[0][0]["op"] == "inet" and pa_calls[0][0]["hours"] == 1
+    assert _form(form_on, action="inet", ip="172.17.104.11") == "cooldown"                      # same user
+    assert _form(form_on, "user2@modern-expo.com", "inet", "172.17.104.10") == "cooldown"       # same IP
+    assert len(pa_calls) == 1
+
+
+def test_form_admin_email_gets_no_bypass(form_on, pa_calls):
+    assert _form(form_on, ADMIN, ip="93.75.1.2") == "ok"
+    assert _form(form_on, ADMIN, ip="93.75.1.3") == "cooldown"
+
+
+@pytest.mark.parametrize("action,ip,code", [
+    ("unblock", "172.17.104.10", "not_home"), ("unblock", "188.163.216.100", "corp"),
+    ("inet", "93.75.1.2", "external"), ("inet", "188.163.216.100", "external"), ("inet", "172.20.22.5", "vpn"),
+    ("inet", "172.17.61.20", "denied"), ("inet", "172.18.48.20", "denied"), ("unblock", "1.2.3", "bad_ip")])
+def test_form_refuses_wrong_targets(form_on, pa_calls, action, ip, code):
+    assert _form(form_on, action=action, ip=ip) == code
+    assert pa_calls == []
+
+
+@pytest.mark.parametrize("email,action", [("x@gmail.com", "unblock"), ("anonymous@form", "unblock"),
+                                          ("a@modern-expo.com.evil.io", "unblock"), (USER, "block")])
+def test_form_bad_email_or_action(form_on, pa_calls, email, action):
+    assert _form(form_on, email, action) == "bad_request" and pa_calls == []
+
+
+def test_form_off_and_kill_switch(cfg, pa_calls):
+    assert _form(cfg) == "form_off"
+    cfg["netdiag_form_enabled"] = True
+    roles.set_setting(cfg, "selfservice_enabled", False, ADMIN)
+    assert _form(cfg) == "disabled"
+    assert pa_calls == []
+
+
+def test_pull_parses_form_message(cfg, monkeypatch):
+    def msg(d):
+        return {"ackId": "a", "message": {"data": _b64.b64encode(_json.dumps(d).encode()).decode()}}
+    got = [msg({"form": {"email": USER, "action": "inet", "ip": "172.17.104.10"}}),
+           msg({"form": {"email": USER, "action": 1, "ip": "x"}}), msg({"t": "x" * 32, "ip": "93.75.1.2"})]
+
+    class R:
+        def __init__(self, j): self.j = j
+        def raise_for_status(self): pass
+        def json(self): return self.j
+
+    class S:
+        def post(self, url, json=None, timeout=None):
+            return R({"receivedMessages": got} if url.endswith(":pull") else {})
+    monkeypatch.setattr(nb, "_pubsub", lambda c: S())
+    out = nb.pubsub_pull(cfg, "projects/p-xxxxx/subscriptions/s")
+    assert out == [{"form": {"email": USER, "action": "inet", "ip": "172.17.104.10"}}, {"t": "x" * 32, "ip": "93.75.1.2"}]
+
+
+def test_inet_link_uses_opening_ip(cfg, pa_calls):
+    tok = ss.mint(cfg, USER, "inet", "spaces/A", "spaces/A/threads/T")[0]
+    r = run(nb.ss_post(tok, Req(NGINX2, "172.17.104.10")))
+    assert r.status_code == 200 and pa_calls[0][0] == {"op": "inet", "ip": "172.17.104.10", "hours": 1}
+    tok = ss.mint(cfg, "user2@modern-expo.com", "inet", "spaces/A", "spaces/A/threads/T")[0]
+    r = run(nb.ss_post(tok, Req(NGINX2, "172.20.22.5")))                 # VPN: refused
+    assert r.status_code == 403 and len(pa_calls) == 1
+
+
+def test_inet_button_for_users():
+    assert "ss_inet" in str(nb.ui.user_home("", False)) and "ss_inet" in nb.USER_FNS
