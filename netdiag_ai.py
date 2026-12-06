@@ -79,7 +79,7 @@ def _db(cfg: dict):
     # CREATE TABLE IF NOT EXISTS не додає колонок у вже створену таблицю (13.11: прод мав ai_jobs від Wi-Fi-версії
     # без medium/ctx → «table ai_jobs has no column named medium»). Доводимо схему до поточної.
     have = {r[1] for r in con.execute("PRAGMA table_info(ai_jobs)")}
-    for col in ("complaint", "details", "medium", "ctx"):
+    for col in ("complaint", "details", "medium", "ctx", "app"):
         if col not in have:
             con.execute(f"ALTER TABLE ai_jobs ADD COLUMN {col} TEXT")
     con.commit()
@@ -109,7 +109,8 @@ WIRED_COMPLAINTS = ("slow", "no_inet", "reconnects", "drops", "other")
 
 
 def enqueue(cfg: dict, mac: str, ip: str, space: str, thread: str, email: str,
-            complaint: str = "other", details: str = "", medium: str = "wifi", ctx: dict | None = None) -> tuple[dict | None, int, str]:
+            complaint: str = "other", details: str = "", medium: str = "wifi", ctx: dict | None = None,
+            app: str = "classic") -> tuple[dict | None, int, str]:
     """→ (задача, позиція, '' | 'dup' | 'full'). Той самий MAC у черзі/в роботі — не дублюємо."""
     con = _db(cfg)
     try:
@@ -127,8 +128,9 @@ def enqueue(cfg: dict, mac: str, ip: str, space: str, thread: str, email: str,
         job = {"id": secrets.token_hex(3), "mac": mac, "ip": ip or "", "space": space, "thread": thread,
                "email": email, "status": QUEUED, "created": int(time.time()),
                "complaint": complaint if complaint in COMPLAINTS else "other", "details": (details or "")[:300],
-               "medium": "wired" if medium == "wired" else "wifi", "ctx": json.dumps(ctx or {}, ensure_ascii=False)[:500]}
-        cols = ("id", "mac", "ip", "space", "thread", "email", "status", "created", "complaint", "details", "medium", "ctx")
+               "medium": "wired" if medium == "wired" else "wifi", "ctx": json.dumps(ctx or {}, ensure_ascii=False)[:500],
+               "app": app if app in ("classic", "addon") else "classic"}
+        cols = ("id", "mac", "ip", "space", "thread", "email", "status", "created", "complaint", "details", "medium", "ctx", "app")
         con.execute(f"INSERT INTO ai_jobs({','.join(cols)}) VALUES({','.join('?' * len(cols))})", tuple(job[k] for k in cols))
         con.execute("DELETE FROM ai_jobs WHERE status NOT IN (?,?) AND created<?", (QUEUED, RUNNING, int(time.time()) - 7 * 86400))
         con.execute("COMMIT")
