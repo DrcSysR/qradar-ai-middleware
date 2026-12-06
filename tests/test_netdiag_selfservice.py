@@ -583,3 +583,35 @@ def test_inet_link_uses_opening_ip(cfg, pa_calls):
 
 def test_inet_button_for_users():
     assert "ss_inet" in str(nb.ui.user_home("", False)) and "ss_inet" in nb.USER_FNS
+
+
+def test_pull_form_stale_logged_and_long_window(cfg, monkeypatch):
+    import time as _t
+    def msg(d, age):
+        pt = _t.strftime("%Y-%m-%dT%H:%M:%SZ", _t.gmtime(_t.time() - age))
+        return {"ackId": "a", "message": {"publishTime": pt, "data": _b64.b64encode(_json.dumps(d).encode()).decode()}}
+    f = {"form": {"email": USER, "action": "unblock", "ip": "93.75.1.2"}}
+    got = [msg(f, 600), msg(f, 4000)]
+
+    class R:
+        def __init__(self, j): self.j = j
+        def raise_for_status(self): pass
+        def json(self): return self.j
+
+    class S:
+        def post(self, url, json=None, timeout=None):
+            return R({"receivedMessages": got} if url.endswith(":pull") else {})
+    monkeypatch.setattr(nb, "_pubsub", lambda c: S())
+    out = nb.pubsub_pull(cfg, "projects/p-xxxxx/subscriptions/s")
+    assert len(out) == 1                          # 10 min old: still processed (form window 30 min)
+    con = ss._db(cfg)
+    rows = con.execute("SELECT email, action, result, detail FROM ss_log").fetchall()
+    con.close()
+    assert [tuple(r) for r in rows] == [(USER, "unblock", "stale", "form")]
+
+
+def test_form_bad_ip_not_logged_raw(form_on, pa_calls):
+    assert _form(form_on, ip="<script>1.2.3") == "bad_ip"
+    con = ss._db(form_on)
+    assert con.execute("SELECT ip FROM ss_log WHERE result='bad_ip'").fetchone()[0] == "-"
+    con.close()

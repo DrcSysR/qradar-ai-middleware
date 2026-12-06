@@ -1101,6 +1101,7 @@ async def user_unblock(cfg: dict, token: str, ip: str) -> str:
 # Path: form script -> Cloud Run /form (Google ID token of the form owner, checked there) -> Pub/Sub -> this poller.
 # Nothing new is reachable from the internet on our side; the topic accepts publishes only from the Cloud Run SA.
 FORM_ACTIONS = {"unblock": "unblock", "inet": "inet"}
+FORM_MAX_AGE = 1800      # form requests survive a bot restart / short outage; older ones are logged as stale
 TAG_RE = re.compile(r"<[^>]+>")
 
 
@@ -1116,6 +1117,7 @@ async def form_request(cfg: dict, email: str, action: str, ip: str) -> tuple[str
     try:
         ip = str(ipaddress.IPv4Address(str(ip or "").strip()))
     except ValueError:
+        ip = "-"         # never log the raw typed string
         code, kind, text = "bad_ip", "-", "⛔ Некоректна IP-адреса. Приклад: 93.75.1.2"
     else:
         if not bool(roles.get_setting(cfg, "selfservice_enabled")):
@@ -1165,8 +1167,15 @@ def pubsub_pull(cfg: dict, sub: str) -> list[dict]:
             data = json.loads(base64.b64decode(msg.get("data") or b"").decode("utf-8"))
             pt = msg.get("publishTime", "")
             age = time.time() - calendar.timegm(time.strptime(pt[:19], "%Y-%m-%dT%H:%M:%S")) if pt else 0
-            if age > ss.TOKEN_TTL + 60:
-                log.info("ss-unblock dropped stale message")
+            is_form = isinstance(data, dict) and isinstance(data.get("form"), dict)
+            if age > (FORM_MAX_AGE if is_form else ss.TOKEN_TTL + 60):
+                if is_form:
+                    f = data["form"]
+                    em, act = form_email(cfg, f.get("email")) or "-", FORM_ACTIONS.get(str(f.get("action")), "-")
+                    ss.log_event(cfg, em, act, "", "-", "stale", "form")
+                    log.warning(f"ss-form dropped stale message user={em} action={act} age={int(age)}s")
+                else:
+                    log.info("ss-unblock dropped stale message")
                 continue
             if isinstance(data, dict) and isinstance(data.get("t"), str) and isinstance(data.get("ip"), str):
                 out.append({"t": data["t"][:64], "ip": data["ip"][:64]})
