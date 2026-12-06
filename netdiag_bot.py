@@ -744,9 +744,14 @@ async def chat(request: Request):
     etype = event.get("type")
     user = event.get("user") or {}
     email = (user.get("email") or "").strip().lower() if user.get("type") == "HUMAN" else ""
+    dm_space = (event.get("space") or {}).get("name", "") if is_dm(event) else ""
+    if etype == "REMOVED_FROM_SPACE" and email and dm_space:
+        await asyncio.to_thread(ss.forget_dm, cfg, email)
     if etype not in ("MESSAGE", "ADDED_TO_SPACE", "CARD_CLICKED"):
         return JSONResponse({})
     role = await asyncio.to_thread(user_role, cfg, email)
+    if role is not None and email and SPACE_RE.match(dm_space):
+        await asyncio.to_thread(ss.remember_dm, cfg, email, dm_space)    # where to send form results
     if role is None:
         log.info(f"deny user={email or '?'} event={etype}")
         if event.get("isDialogEvent"):
@@ -1112,6 +1117,48 @@ def form_email(cfg: dict, email) -> str | None:
     return em if re.fullmatch(r"[a-z0-9._%+-]{1,64}@" + dom, em) else None
 
 
+def find_dm(cfg: dict, email: str) -> str | None:
+    """The user's DM space with the bot, remembered from their Chat events (Chat API cannot look it up by email)."""
+    try:
+        sp = ss.get_dm(cfg, email)
+    except Exception as e:
+        log.warning(f"find_dm: {type(e).__name__}")
+        return None
+    return sp if sp and SPACE_RE.match(sp) else None
+
+
+# What a form user is told in the bot DM: the result only, no hosts, services or tags.
+FORM_DM_GENERIC = {
+    "invalid": "Цю адресу не можна обробити — перевірте IP у формі.",
+    "pa_error": "Не вдалося виконати запит — спробуйте пізніше або зверніться в IT.",
+    "disabled": "Самообслуговування зараз вимкнене.",
+}
+
+
+def form_dm_text(cfg: dict, action: str, code: str, ip: str, text: str) -> str:
+    head = "📝 Ваша заявка з форми самообслуговування"
+    e_ip = ip if ip != "-" else ""
+    if code == "ok":
+        cds = {**roles.SETTING_DEFAULTS["user_cooldowns"], **(roles.get_setting(cfg, "user_cooldowns") or {})}
+        nxt = roles.human_duration(cds.get(action))
+        if action == "inet":
+            till = time.strftime("%H:%M", time.localtime(time.time() + 3600))
+            res = f"✅ Доступ надано для {e_ip} на 1 годину (до {till})."
+        else:
+            res = f"✅ IP {e_ip} розблоковано. Доступ відновиться протягом хвилини."
+        return f"{head}\n{res}\nДію записано; наступний такий запит — через {nxt}."
+    return f"{head}\n" + (("⛔ " + FORM_DM_GENERIC[code]) if code in FORM_DM_GENERIC else TAG_RE.sub("", text))
+
+
+def form_dm(cfg: dict, email: str, action: str, code: str, ip: str, text: str) -> None:
+    sp = find_dm(cfg, email)
+    if not sp:
+        log.info(f"ss-form dm user={email} skipped (no DM with the bot)")
+        return
+    ok = chat_post(cfg, sp, {"text": form_dm_text(cfg, action, code, ip, text)})
+    log.info(f"ss-form dm user={email} ok={ok}")
+
+
 async def form_request(cfg: dict, email: str, action: str, ip: str) -> tuple[str, str]:
     """Never admin here: a form answer is not a Chat-authenticated session, so cooldowns always apply."""
     try:
@@ -1128,6 +1175,7 @@ async def form_request(cfg: dict, email: str, action: str, ip: str) -> tuple[str
             code, kind, text = await inet_core(cfg, email, ip, False, via="форма")
     await asyncio.to_thread(ss.log_event, cfg, email, action, ip, kind, code, "form")
     log.info(f"ss-form user={email} action={action} ip={ip} kind={kind} result={code}")
+    spawn(asyncio.to_thread(form_dm, cfg, email, action, code, ip, text))
     return code, TAG_RE.sub("", text)
 
 

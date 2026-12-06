@@ -33,6 +33,7 @@ KIND_TEXT = {
 }
 
 SS_SQL = """
+CREATE TABLE IF NOT EXISTS dm_spaces (email TEXT PRIMARY KEY, space TEXT NOT NULL, ts INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS ss_tokens (token TEXT PRIMARY KEY, email TEXT NOT NULL, action TEXT NOT NULL,
   space TEXT, thread TEXT, created INTEGER NOT NULL, exp INTEGER NOT NULL, used INTEGER, ip TEXT);
 CREATE INDEX IF NOT EXISTS ss_tokens_email ON ss_tokens(email, created);
@@ -287,6 +288,36 @@ def remember(cfg: dict, email: str, ip: str, kind: str) -> None:
                         (email, ip, kind, int(time.time())))
     finally:
         con.close()
+
+
+def remember_dm(cfg: dict, email: str, space: str) -> None:
+    """The user's DM space with the bot, learned from Chat events (the app cannot look it up by email)."""
+    con = _db(cfg)
+    try:
+        with con:
+            con.execute("INSERT INTO dm_spaces (email, space, ts) VALUES (?, ?, ?) "
+                        "ON CONFLICT(email) DO UPDATE SET space = excluded.space, ts = excluded.ts",
+                        (email, space, int(time.time())))
+    finally:
+        con.close()
+
+
+def forget_dm(cfg: dict, email: str) -> None:
+    con = _db(cfg)
+    try:
+        with con:
+            con.execute("DELETE FROM dm_spaces WHERE email = ?", (email,))
+    finally:
+        con.close()
+
+
+def get_dm(cfg: dict, email: str) -> str | None:
+    con = _db(cfg)
+    try:
+        r = con.execute("SELECT space FROM dm_spaces WHERE email = ?", (email,)).fetchone()
+    finally:
+        con.close()
+    return r[0] if r else None
 
 
 # ============================================================================ сторінка

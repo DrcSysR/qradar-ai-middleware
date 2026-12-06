@@ -501,8 +501,9 @@ import json as _json  # noqa: E402
 
 
 @pytest.fixture
-def form_on(cfg, pa_calls):
+def form_on(cfg, pa_calls, monkeypatch):
     cfg["netdiag_form_enabled"] = True
+    monkeypatch.setattr(nb, "find_dm", lambda c, e: "spaces/DM1" if e == USER else None)
     return cfg
 
 
@@ -615,3 +616,56 @@ def test_form_bad_ip_not_logged_raw(form_on, pa_calls):
     con = ss._db(form_on)
     assert con.execute("SELECT ip FROM ss_log WHERE result='bad_ip'").fetchone()[0] == "-"
     con.close()
+
+
+FORBIDDEN_WORDS = ("wan-block", "tmp-inet", "pa-vm", "palo", "qradar", "nginx", "mdlwr", "cloud run")
+
+
+def _dms(cfg):
+    return [b["text"] for sp, th, b in cfg["_posted"] if sp == "spaces/DM1"]
+
+
+def test_form_dm_unblock_ok_and_cooldown(form_on, pa_calls):
+    assert _form(form_on, ip="93.75.1.2") == "ok"
+    assert _form(form_on, ip="93.75.1.3") == "cooldown"
+    d = _dms(form_on)
+    assert len(d) == 2
+    assert "розблоковано" in d[0] and "93.75.1.2" in d[0] and "наступний такий запит — через 10 хв" in d[0]
+    assert "повторити о" in d[1]
+    assert not any(w in t.lower() for t in d for w in FORBIDDEN_WORDS)
+
+
+def test_form_dm_inet_ok_and_refusal_without_internals(form_on, pa_calls, monkeypatch):
+    assert _form(form_on, action="inet", ip="172.17.104.10") == "ok"
+    monkeypatch.setattr(nb.netdiag_pa, "validate", lambda *a, **k: (None, "x — tmp-inet дається лише внутрішнім IP"))
+    assert _form(form_on, action="inet", ip="172.17.104.12") == "invalid"
+    d = _dms(form_on)
+    assert "Доступ надано для 172.17.104.10 на 1 годину" in d[0] and "через 1 год" in d[0]
+    assert "перевірте IP" in d[1]
+    assert not any(w in t.lower() for t in d for w in FORBIDDEN_WORDS)
+
+
+def test_form_no_dm_when_user_has_no_bot(form_on, pa_calls):
+    assert _form(form_on, "user2@modern-expo.com", ip="93.75.1.2") == "ok"
+    assert _dms(form_on) == []
+
+
+def test_dm_space_learned_from_events_and_forgotten(cfg, monkeypatch):
+    monkeypatch.setattr(nb, "verify_chat_token", lambda t, a: True)
+
+    class CReq:
+        def __init__(self, ev):
+            self.client = type("C", (), {"host": NGINX2})()
+            self.headers = {"authorization": "Bearer x"}
+            self._ev = ev
+
+        async def json(self):
+            return self._ev
+    ev = {"type": "MESSAGE", "user": {"type": "HUMAN", "email": USER}, "space": {"name": "spaces/DMu", "type": "DM"},
+          "message": {"text": "меню"}}
+    run(nb.chat(CReq(ev)))
+    assert nb.find_dm(cfg, USER) == "spaces/DMu"
+    run(nb.chat(CReq({**ev, "space": {"name": "spaces/GRP", "type": "ROOM"}})))     # group spaces are not stored
+    assert nb.find_dm(cfg, USER) == "spaces/DMu"
+    run(nb.chat(CReq({**ev, "type": "REMOVED_FROM_SPACE"})))
+    assert nb.find_dm(cfg, USER) is None
